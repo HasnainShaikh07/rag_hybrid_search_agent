@@ -1,20 +1,21 @@
-"""Retrieval logic: keyword search first, semantic search as a fallback.
+"""Retrieval logic: hybrid search (keyword + semantic) -> RRF merge -> rerank.
 
 This is the "R" in RAG. It is a plain async function (not tied to the agent), so
 it can be unit-tested and reused from scripts.
 
-    question ─► keyword search ─► rerank ─► best score >= threshold? ── yes ─► use keyword results
-                                                        │
-                                                        no
-                                                        ▼
-                     semantic search (Gemini embedding) ─► rerank ─────────► use semantic results
+Default ("hybrid"):
 
-Why keyword first? Keyword search is cheap (no Gemini call) and precise when the
-question shares words with the answer ("ConversePro launch date"). When it doesn't
-("how do we treat new hires?" vs. a chunk about "onboarding"), the reranker scores
-the keyword hits low, and semantic search, which understands meaning, takes over.
+    question ─┬─► sparse encoding ──► sparse index (keywords) ─┐
+              │                                                 ├─► RRF merge ─► rerank ─► top N
+              └─► Gemini embedding ─► dense index  (meaning)  ─┘
+
+Other modes, for comparison:
+- "fallback": keyword search first; semantic search only if the keyword hits aren't
+  relevant enough (best rerank score < RELEVANCE_THRESHOLD).
+- "keyword" / "semantic": a single search.
 """
 
+import asyncio
 import logging
 from typing import Literal
 
@@ -25,8 +26,8 @@ from src.vector_store import Match
 
 logger = logging.getLogger(__name__)
 
-SearchType = Literal["auto", "keyword", "semantic"]
-Method = Literal["keyword", "semantic"]
+SearchType = Literal["hybrid", "fallback", "keyword", "semantic"]
+Method = Literal["hybrid", "keyword", "semantic"]
 
 
 class SearchResult(BaseModel):
@@ -41,6 +42,9 @@ class SearchResult(BaseModel):
     headings: list[str] = Field(default_factory=list, description="Section headings")
 
 
+# ----------------------------------------------------------------------------- searches
+
+
 async def keyword_search(deps: AgentDependencies, query: str, top_k: int) -> list[Match]:
     """Find chunks sharing important WORDS (sparse encoding -> sparse index)."""
     [vector] = await deps.store.encode_sparse([query], input_type="query")
@@ -53,12 +57,56 @@ async def semantic_search(deps: AgentDependencies, query: str, top_k: int) -> li
     return await deps.store.query_dense(vector, top_k=top_k)
 
 
+def reciprocal_rank_fusion(result_lists: list[list[Match]], k: int = 60) -> list[Match]:
+    """Merge several ranked lists into one using Reciprocal Rank Fusion (RRF).
+
+    Keyword scores (dotproduct, unbounded) and semantic scores (cosine, ~0-1) are on
+    different scales, so we can't just add them. RRF ignores the raw scores and
+    uses only each chunk's *rank* (position) in each list:
+
+        RRF(chunk) = sum over lists of  1 / (k + rank)      (rank starts at 1)
+
+    A chunk that ranks well in BOTH lists beats one that tops only one list.
+    k=60 is the standard value from Cormack et al. (2009); a larger k flattens the
+    difference between rank 1 and rank 10.
+
+    Args:
+        result_lists: Ranked lists of matches (best first).
+        k: Smoothing constant.
+
+    Returns:
+        Unique matches sorted by fused score (best first), `score` set to the RRF score.
+    """
+    scores: dict[str, float] = {}
+    first_seen: dict[str, Match] = {}
+    for results in result_lists:
+        for rank, match in enumerate(results, start=1):
+            scores[match.id] = scores.get(match.id, 0.0) + 1.0 / (k + rank)
+            first_seen.setdefault(match.id, match)
+
+    ranked_ids = sorted(scores, key=lambda chunk_id: scores[chunk_id], reverse=True)
+    return [
+        Match(id=cid, score=scores[cid], metadata=first_seen[cid].metadata) for cid in ranked_ids
+    ]
+
+
+async def hybrid_search(deps: AgentDependencies, query: str, top_k: int) -> list[Match]:
+    """Run keyword and semantic search at the same time and merge them with RRF."""
+    keyword, semantic = await asyncio.gather(
+        keyword_search(deps, query, top_k), semantic_search(deps, query, top_k)
+    )
+    merged = reciprocal_rank_fusion([keyword, semantic], k=deps.settings.rrf_k)
+    logger.info(
+        "hybrid: keyword=%d semantic=%d merged=%d", len(keyword), len(semantic), len(merged)
+    )
+    return merged
+
+
 def is_relevant(results: list[Match], threshold: float) -> bool:
-    """Decide whether reranked results answer the query well enough.
+    """Decide whether reranked results answer the query well enough ("fallback" mode).
 
     Raw keyword scores can't tell us this: they grow with word overlap and have no
-    fixed scale. Rerank scores do: they are 0-1, comparable across queries, and
-    come from a model that reads the question and the chunk together.
+    fixed scale. Rerank scores can: they are 0-1 and comparable across queries.
 
     Args:
         results: Reranked matches, best first.
@@ -70,26 +118,26 @@ def is_relevant(results: list[Match], threshold: float) -> bool:
     return bool(results) and results[0].score >= threshold
 
 
+# ----------------------------------------------------------------------------- entry point
+
+
 async def search_documents(
     deps: AgentDependencies,
     query: str,
     match_count: int | None = None,
-    search_type: SearchType = "auto",
+    search_type: SearchType = "hybrid",
 ) -> list[SearchResult]:
     """Retrieve the most relevant chunks for a query.
 
-    - "auto" (default): keyword search first; if its best reranked chunk scores below
-      `relevance_threshold`, fall back to semantic search.
-    - "keyword" / "semantic": run only that search (useful for comparison).
-
-    Every search fetches `retrieval_candidates` chunks, then the reranker keeps the
-    best `match_count`.
+    Stage 1 (recall):    fetch `retrieval_candidates` chunks per search
+                         ("hybrid" runs both searches and merges them with RRF).
+    Stage 2 (precision): a cross-encoder reranks the candidates; keep the best `match_count`.
 
     Args:
         deps: Agent dependencies (settings, embedder, store).
         query: The search text.
         match_count: Number of results to return (default from settings).
-        search_type: "auto", "keyword" or "semantic".
+        search_type: "hybrid" (default), "fallback", "keyword" or "semantic".
 
     Returns:
         Results ordered from most to least relevant.
@@ -99,19 +147,25 @@ async def search_documents(
     top_k = max(settings.retrieval_candidates, match_count)
 
     method: Method
-    if search_type in ("auto", "keyword"):
+    if search_type == "hybrid":
+        method = "hybrid"
+        candidates = await hybrid_search(deps, query, top_k)
+        ranked = await deps.store.rerank(query, candidates, top_n=match_count)
+
+    elif search_type in ("fallback", "keyword"):
         method = "keyword"
         candidates = await keyword_search(deps, query, top_k)
         ranked = await deps.store.rerank(query, candidates, top_n=match_count)
 
-        if search_type == "auto" and not is_relevant(ranked, settings.relevance_threshold):
+        if search_type == "fallback" and not is_relevant(ranked, settings.relevance_threshold):
             best = f"{ranked[0].score:.2f}" if ranked else "none"
             logger.info("keyword best score %s < threshold, falling back to semantic", best)
             method = "semantic"
+            candidates = await semantic_search(deps, query, top_k)
+            ranked = await deps.store.rerank(query, candidates, top_n=match_count)
+
     else:
         method = "semantic"
-
-    if method == "semantic":
         candidates = await semantic_search(deps, query, top_k)
         ranked = await deps.store.rerank(query, candidates, top_n=match_count)
 

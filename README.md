@@ -4,7 +4,7 @@ A small, readable **Agentic RAG** (Retrieval-Augmented Generation) system you ca
 
 - **Google Gemini** is the LLM (`gemini-3.8-flash`) and creates the embeddings (`gemini-embedding-2`).
 - **Pinecone** is the vector database. It also hosts the keyword model (`pinecone-sparse-english-v0`) and the reranking model (`bge-reranker-v2-m3`).
-- **Keyword search first, semantic search as a fallback.** If the keyword hits are relevant (judged by a reranker), they're used. If not, meaning-based search takes over.
+- **Hybrid search**: keyword search and meaning-based (semantic) search run side by side, their results are merged with **Reciprocal Rank Fusion**, and a reranker picks the best passages.
 - **Docling** converts documents (PDF, DOCX, PPTX, XLSX, HTML, Markdown) and splits them into chunks. It runs CPU-only.
 - **Pydantic AI** is the agent framework: it handles tool calling, streaming and conversation memory.
 - **Rich** draws the chat interface in the terminal.
@@ -42,7 +42,7 @@ By the end you should be able to explain and change each of these:
 | What embeddings are, and why queries and documents are embedded differently | `src/embeddings.py` |
 | Storing and searching vectors in a managed vector database | `src/vector_store.py` |
 | Dense (meaning) vs sparse (keyword) vectors | `src/vector_store.py`, `src/embeddings.py` |
-| **Routing** between keyword and semantic search with a relevance threshold | `src/tools.py` |
+| **Hybrid search** and merging result lists with **Reciprocal Rank Fusion** | `src/tools.py` |
 | **Two-stage retrieval**: fast candidate search, then accurate reranking | `src/tools.py` |
 | Giving an LLM a *tool* and letting it decide when to use it (agentic RAG) | `src/agent.py` |
 | Streaming tokens and tool calls to a user interface | `src/cli.py` |
@@ -67,14 +67,14 @@ flowchart LR
 
     subgraph Query["② Query (every question)"]
         Q[User question] --> AG[Pydantic AI agent<br/>+ Gemini LLM]
-        AG -- "decides to call<br/>search_knowledge_base" --> K1[Keyword search<br/>top 20]
-        K1 --> KR[Rerank<br/>keyword hits]
-        KR --> D{best score ≥<br/>threshold?}
-        D -- yes --> OUT[Best 5 passages]
-        D -- no --> S1[Gemini embed query<br/>+ semantic search, top 20]
-        S1 --> SR[Rerank<br/>semantic hits]
-        SR --> OUT
-        OUT -- passages + sources --> AG
+        AG -- "decides to call<br/>search_knowledge_base" --> SQ[Sparse-encode<br/>query]
+        AG --> EQ[Gemini<br/>embed query]
+        SQ --> K1[Keyword search<br/>top 20]
+        EQ --> S1[Semantic search<br/>top 20]
+        K1 --> RRF[Reciprocal Rank<br/>Fusion merge]
+        S1 --> RRF
+        RRF --> S2[Pinecone rerank<br/>keep best 5]
+        S2 -- passages + sources --> AG
         AG --> R[Answer with citations]
     end
 
@@ -93,9 +93,9 @@ flowchart LR
    - Each vector goes into its own Pinecone index, together with the chunk's text and source.
 2. **Query:**
    - The user asks a question, and the Gemini LLM decides whether it needs to search.
-   - If it does, it calls our tool. The tool first runs a **keyword** search (the 20 chunks sharing the most important words).
-   - A *reranker* model reads the question together with each candidate and gives it a 0–1 relevance score.
-   - If the best score is high enough, the top 5 keyword hits are used. If not, the tool runs a **semantic** search (the 20 chunks closest in meaning), reranks those, and uses the top 5.
+   - If it does, it calls our tool. The tool runs two searches at the same time: **keyword** (the 20 chunks sharing the most important words) and **semantic** (the 20 chunks closest in meaning).
+   - **Reciprocal Rank Fusion** merges the two lists. Chunks that both searches found rise to the top.
+   - A *reranker* model then reads the question together with each candidate and keeps the 5 best.
    - Those passages go back to the LLM, which writes an answer that cites its sources.
 
 ---
@@ -176,48 +176,58 @@ There are two ways to find a chunk, and each has a blind spot:
 | Cost per query | One cheap call to Pinecone | One Gemini embedding call |
 | Pinecone index | `rag-agent-sparse` (dotproduct) | `rag-agent` (cosine) |
 
-The sparse model is a *learned* version of classic BM25 keyword scoring: it gives each word in a text a weight for how important that word is. Each chunk is written to **both** indexes, with the same id and metadata, so either search can find it.
+The sparse model is a *learned* version of classic BM25 keyword scoring: it gives each word in a text a weight for how important that word is. Each chunk is written to **both** indexes, with the same id and metadata, which is the layout Pinecone recommends for hybrid search. The shared id is what lets us recognise "this keyword hit and that semantic hit are the same chunk".
 
-### 3.6 Keyword first, semantic as a fallback
+### 3.6 Hybrid search: run both, merge with Reciprocal Rank Fusion
 
-This project uses a simple routing rule:
+Since each search has a blind spot, **hybrid search runs both on every question and merges the results**, so each covers the other's weakness. The two searches run at the same time (`asyncio.gather`), so hybrid takes about as long as the slower of the two, not the sum.
+
+Now we have two top-20 lists. How do we merge them? Their scores **can't be compared**: a keyword dotproduct can be any size, while cosine similarity is about 0–1. **Reciprocal Rank Fusion (RRF)** solves this by ignoring the scores and using only each chunk's **rank** (position):
 
 ```
-question ─► keyword search ─► rerank ─► best score ≥ RELEVANCE_THRESHOLD? ── yes ─► answer from keyword results
-                                                     │
-                                                     no
-                                                     ▼
-                   semantic search (Gemini embedding) ─► rerank ─────────► answer from semantic results
+RRF(chunk) = Σ  1 / (k + rank)        summed over every list the chunk appears in; k = 60
 ```
 
-- **"What was decided about the ConversePro launch?"** The question shares words with the answer, so keyword search finds it, the reranker scores it high, and **semantic search never runs**.
-- **"How do we look after new employees?"** The answer is in the handbook's "Mentor Program" and "Your first week" sections, which share few words with the question. Keyword search finds nothing that really answers it, so the reranker scores its hits low and **semantic search takes over**.
+A worked example:
 
-**How do we know whether the keyword results are relevant?** Not from the keyword scores themselves: they grow with word overlap and have no fixed scale, so "12.7" means nothing on its own. Instead we ask the **reranker** (§3.7), which gives every chunk a 0–1 relevance score that means the same thing for every question. `is_relevant()` in `src/tools.py` checks whether the best score reaches `RELEVANCE_THRESHOLD` (default `0.5`).
+| Chunk | Keyword rank | Semantic rank | RRF score |
+|---|---|---|---|
+| A | 1 | not found | 1/61 = 0.0164 |
+| C | 3 | 2 | 1/63 + 1/62 = **0.0320** |
+| D | not found | 1 | 1/61 = 0.0164 |
 
-Tuning the threshold:
-- **Higher** (e.g. `0.8`): falls back to semantic more often. Safer, but more Gemini calls.
-- **Lower** (e.g. `0.2`): trusts keyword hits more often. Cheaper, but sometimes accepts weak matches.
+Chunk C wasn't first in either list, but **both searches agreed** it was relevant, so it wins. This is the same algorithm the original MongoDB version of this project used (`reciprocal_rank_fusion` in `src/tools.py`). The constant `k=60` comes from the paper that introduced RRF (Cormack et al., 2009). A larger `k` shrinks the gap between rank 1 and rank 10.
 
-The CLI prints which search was used on every turn (`✓ Found 5 relevant chunks via keyword search`), so you can watch the routing happen.
+Real examples from the sample documents:
+- **"What was decided about the ConversePro launch?"** Keyword search nails the exact product name. Semantic search also finds launch and roadmap discussions. Chunks found by both rise to the top.
+- **"How do we look after new employees?"** The answer is in the handbook's "Mentor Program" and "Your first week" sections, which share few words with the question. Semantic search finds them; keyword search contributes little, and that's fine.
 
-> **The alternative design: hybrid search with fusion.** Instead of *either/or*, you can run both searches every time and merge their lists with Reciprocal Rank Fusion (RRF). That's what the original MongoDB version of this project did. It's more robust (it never has to choose) but always pays for both searches. Building it and comparing the two designs is [Exercise 8](#12-exercises).
+#### Other search modes (for comparison)
+
+The agent's tool takes a `search_type` argument. `"hybrid"` is the default; the others exist so you can compare designs (Exercise 1):
+
+| `search_type` | What it does |
+|---|---|
+| `"hybrid"` *(default)* | Keyword + semantic at the same time, merged with RRF, then reranked |
+| `"fallback"` | Keyword search first. Only if its best rerank score is below `RELEVANCE_THRESHOLD` (default 0.5) does semantic search run. Saves the Gemini call when keywords are enough, but never combines the two |
+| `"keyword"` | Keyword search only |
+| `"semantic"` | Semantic search only |
+
+The CLI prints which search produced the results on every turn (`✓ Found 5 relevant chunks via hybrid search`).
 
 ### 3.7 Reranking: bi-encoder → cross-encoder
 
-Each search returns `RETRIEVAL_CANDIDATES=20` candidates. The reranker then picks the best few precisely.
+RRF gives us a good *candidate* list (up to 40 chunks, fewer when the two searches overlap). The reranker then picks the best few precisely.
 
-| | Stage 1: keyword or semantic search | Stage 2: reranking |
+| | Stage 1: hybrid search + RRF | Stage 2: reranking |
 |---|---|---|
 | Model type | Sparse vectors / **bi-encoder** (embeddings) | **Cross-encoder** (`bge-reranker-v2-m3`) |
 | How it works | Query and document are encoded **separately**, then compared | The model reads query **and** document **together** and outputs a 0–1 relevance score |
 | Speed | Very fast. Document vectors are computed once, ahead of time | Slow. Must run once per (query, document) pair |
 | Accuracy | Good at "shares these words" / "roughly about this topic" | Much better at "actually answers this question" |
-| Our setting | Fetch `RETRIEVAL_CANDIDATES=20` | Keep `DEFAULT_MATCH_COUNT=5` |
+| Our setting | `RETRIEVAL_CANDIDATES=20` from *each* search | Keep `DEFAULT_MATCH_COUNT=5` |
 
-The reranker does **two jobs** here: it orders the final results, and its score decides whether to fall back to semantic search. The keyword model and the reranker both run on Pinecone's servers (`pc.inference.embed` / `pc.inference.rerank`), so they need no extra install and no GPU.
-
-The agent's tool also accepts `search_type="keyword"` or `"semantic"` to force one search, which is handy for comparisons (see Exercise 1).
+We get **the recall of a fast search and the precision of a slow model**. Hybrid search casts a wide net cheaply, and the reranker picks the best fish. The keyword model and the reranker both run on Pinecone's servers (`pc.inference.embed` / `pc.inference.rerank`), so they need no extra install and no GPU.
 
 ### 3.8 Agentic RAG
 
@@ -313,8 +323,8 @@ uv run python -m src.cli
 
 ```
 You: What is NeuralFlow's revenue goal for 2025?
-  → search_knowledge_base query='NeuralFlow revenue goal 2025' type=auto match_count=5
-  ✓ Found 5 relevant chunks via keyword search:
+  → search_knowledge_base query='NeuralFlow revenue goal 2025' type=hybrid match_count=5
+  ✓ Found 5 relevant chunks via hybrid search:
 Assistant: NeuralFlow AI's primary objective is to reach $12M in annual recurring
 revenue by the end of 2025 (Source: NeuralFlow AI - Mission and Goals). ...
 ```
@@ -340,7 +350,7 @@ Type `clear` to reset the conversation and `exit` to quit.
 │   ├── embeddings.py       # GeminiEmbedder: query vs document embeddings, batching, retries
 │   ├── vector_store.py     # PineconeStore: dense + sparse indexes, sparse encoding, rerank
 │   ├── dependencies.py     # AgentDependencies + create_dependencies() (open once, close always)
-│   ├── tools.py            # search_documents(): keyword → rerank → (semantic fallback)
+│   ├── tools.py            # search_documents(): keyword + semantic → RRF → rerank
 │   ├── prompts.py          # the system prompt
 │   ├── agent.py            # Pydantic AI agent with the search_knowledge_base tool
 │   ├── cli.py              # streaming terminal chat
@@ -451,22 +461,25 @@ agent = Agent(get_llm_model(settings), deps_type=AgentDependencies, instructions
 agent.tool(search_knowledge_base)
 ```
 
-The LLM sees the tool's name, docstring and parameters (`query: str, match_count: int = 5, search_type: "auto" | "keyword" | "semantic" = "auto"`). Because `search_type` is a `Literal`, the LLM is told exactly which values are allowed. If it decides to search, Pydantic AI calls our function and passes `ctx.deps`, the object holding the embedder and the store. **Credentials never go through the LLM.**
+The LLM sees the tool's name, docstring and parameters (`query: str, match_count: int = 5, search_type: "hybrid" | "fallback" | "keyword" | "semantic" = "hybrid"`). Because `search_type` is a `Literal`, the LLM is told exactly which values are allowed. If it decides to search, Pydantic AI calls our function and passes `ctx.deps`, the object holding the embedder and the store. **Credentials never go through the LLM.**
 
 ### Step 3: retrieve (`tools.py`)
 
 ```python
-# 1. Keyword search (cheap: no Gemini call), then rerank
-candidates = await keyword_search(deps, query, top_k=20)        # sparse encode → sparse index
-ranked = await deps.store.rerank(query, candidates, top_n=match_count)
+# Stage 1 (recall): both searches run concurrently, then RRF merges them
+keyword, semantic = await asyncio.gather(
+    keyword_search(deps, query, top_k=20),    # sparse encode → sparse index
+    semantic_search(deps, query, top_k=20),   # Gemini embed → dense index
+)
+candidates = reciprocal_rank_fusion([keyword, semantic], k=60)
 
-# 2. Not relevant enough? Fall back to semantic search
-if search_type == "auto" and not is_relevant(ranked, settings.relevance_threshold):
-    candidates = await semantic_search(deps, query, top_k=20)   # Gemini embed → dense index
-    ranked = await deps.store.rerank(query, candidates, top_n=match_count)
+# Stage 2 (precision)
+ranked = await deps.store.rerank(query, candidates, top_n=match_count)
 ```
 
-Each result records `found_by="keyword"` or `"semantic"`. `format_results_for_llm()` puts that in its first line, which is what the CLI prints after each search.
+`asyncio.gather` matters here: both searches wait on the network, so running them together takes about as long as the slower one instead of the sum of both.
+
+Each result records `found_by` (`"hybrid"`, `"keyword"` or `"semantic"`). `format_results_for_llm()` puts that in its first line, which is what the CLI prints after each search.
 
 ### Step 4: format for the LLM
 
@@ -506,8 +519,9 @@ All settings live in `src/settings.py` and can be overridden in `.env`. Names ar
 | `PINECONE_CLOUD` / `PINECONE_REGION` | `aws` / `us-east-1` | Where the serverless indexes live. The free plan supports `aws/us-east-1` |
 | `SPARSE_MODEL` | `pinecone-sparse-english-v0` | Pinecone-hosted keyword model |
 | `RERANK_MODEL` | `bge-reranker-v2-m3` | Also: `cohere-rerank-3.5`, `pinecone-rerank-v0` |
-| `RETRIEVAL_CANDIDATES` | `20` | How many chunks a search fetches before reranking |
-| `RELEVANCE_THRESHOLD` | `0.5` | Keyword results are used if the best rerank score (0–1) reaches this; otherwise semantic search runs |
+| `RETRIEVAL_CANDIDATES` | `20` | How many chunks *each* search fetches before reranking |
+| `RRF_K` | `60` | Reciprocal Rank Fusion constant |
+| `RELEVANCE_THRESHOLD` | `0.5` | `"fallback"` mode only: keyword results are used if the best rerank score (0–1) reaches this; otherwise semantic search runs |
 | `DEFAULT_MATCH_COUNT` | `5` | Stage 2 results when the agent doesn't specify |
 | `MAX_MATCH_COUNT` | `15` | Upper limit the agent can request |
 | `CHUNK_MAX_TOKENS` | `512` | Chunk size. Re-ingest with `--clean` after changing it |
@@ -541,17 +555,21 @@ DOCX, PPTX, XLSX, HTML and Markdown keep their **full structure**: headings and 
 ### 9.2 Audio is not supported
 Transcribing audio locally needs Whisper (PyTorch). It was removed to keep the install small. See Exercise 7 for a way to add it back *without* PyTorch.
 
-### 9.3 Keyword first, semantic fallback (instead of always running both)
+### 9.3 Hybrid search with two indexes + RRF + reranker
+
+Pinecone offers two ways to do hybrid search:
+- **one "hybrid" index** that stores dense and sparse values on the same record and blends them with a weight (`alpha`) at query time, or
+- **two separate indexes** whose results you merge yourself.
+
+We use **two indexes**, which is the approach Pinecone recommends.
 
 | You gain | You pay |
 |---|---|
-| Most fact questions are answered without any Gemini embedding call | Questions that need semantic search pay for **two** reranks (keyword attempt + semantic) |
-| Exact names, codes and numbers are matched precisely | The result depends on one threshold, which needs tuning for your documents |
-| The routing is easy to see and explain (`found_by` in every result) | A chunk is never found by *both* searches at once. Fusion (Exercise 8) can surface chunks that each search only half-finds |
+| Each search can be run, inspected and tuned on its own (`search_type="keyword"` / `"semantic"`) | Two indexes to create, fill and keep in sync (same ids, deleted together) |
+| RRF needs no weight tuning: it only uses ranks | Metadata (including chunk text) is stored twice |
+| The dense index keeps the cosine metric; only the sparse index needs dotproduct | Every question pays for both searches (one Gemini embedding + one sparse encoding) |
 
-**Two indexes** are needed because Pinecone keeps dense and sparse vectors in separate indexes (the layout it recommends). The cost is that metadata, including chunk text, is stored twice, and both indexes must be kept in sync (same ids, deleted together).
-
-**Calibrate the threshold** once you have real data: ask 10–20 questions with `search_type="keyword"`, look at the best rerank score when the answer was right and when it was wrong, and set `RELEVANCE_THRESHOLD` between the two groups.
+**Hybrid vs fallback.** The `"fallback"` mode skips the Gemini call when keyword hits are good enough, which is cheaper, but it never combines the two searches, and it depends on a threshold you have to tune. Hybrid is the default because it's more robust: it never has to guess which search is right.
 
 ### 9.4 Chunk text stored in Pinecone metadata
 One system instead of two (vector DB + document DB). The cost: Pinecone limits metadata to 40 KB per record, which is fine for 512-token chunks, and there's no separate "documents" table for listing or editing source files.
@@ -582,7 +600,7 @@ uv run pytest -v
 |---|---|
 | `test_chunker.py` | Real Docling conversion of the sample docs, token limits, headings kept, **no torch installed** |
 | `test_embeddings.py` | Query/document prefixes, one `Content` per text, batching, 429 retry |
-| `test_tools.py` | Keyword results used when relevant, semantic fallback when not, forced modes, threshold edge case, `match_count` cap |
+| `test_tools.py` | RRF maths, hybrid runs both searches and favours overlap, fallback mode, single searches, `match_count` cap |
 | `test_ingest.py` | Stable IDs, title extraction, record metadata + sparse vectors |
 | `test_agent.py` | The agent calls the tool, and the CLI streaming loop keeps history |
 
@@ -600,8 +618,7 @@ uv run ruff check src tests && uv run ruff format src tests
 |---|---|
 | `Could not load settings: ... gemini_api_key Field required` | No `.env` file, or the key name is wrong. `cp .env.example .env` and fill it in |
 | `Pinecone index 'rag-agent' not found` (or `rag-agent-sparse`) when chatting | Run ingestion first. It creates both indexes |
-| CLI always says "via semantic search" | Keyword hits never reach `RELEVANCE_THRESHOLD`. Lower it, or check what keyword search returns with `search_type="keyword"` |
-| CLI always says "via keyword search", but answers are weak | The threshold is too low. Raise `RELEVANCE_THRESHOLD` |
+| Keyword search returns nothing for a query | The query had no words the sparse model recognises (e.g. only stop-words). Hybrid mode still returns the semantic results |
 | `Index has dimension 3072, but EMBEDDING_DIMENSION is 768` | You changed the dimension. Delete the index in the Pinecone console (or change the index name), then re-ingest |
 | `429 RESOURCE_EXHAUSTED` from Gemini | Free-tier rate limit. The embedder retries automatically. If it still fails, lower `EMBEDDING_BATCH_SIZE` or wait a minute |
 | Agent says "no information found" right after ingesting | Pinecone is *eventually consistent*. Wait a few seconds and ask again |
@@ -615,14 +632,14 @@ uv run ruff check src tests && uv run ruff format src tests
 
 Each exercise builds on the code above and is roughly ordered by difficulty.
 
-1. **Compare the search modes.** In a small script, call `search_documents(deps, query, search_type=...)` with `"keyword"`, `"semantic"` and `"auto"`, and print `found_by` and `score` for each result. Try one question about meaning ("how do we look after new employees?") and one with an exact name ("ConversePro launch"). Which search does `auto` pick for each, and why?
+1. **Compare the search modes.** In a small script, call `search_documents(deps, query, search_type=...)` with `"keyword"`, `"semantic"`, `"hybrid"` and `"fallback"`, and print the chunk ids and scores. Try one question about meaning ("how do we look after new employees?") and one with an exact name ("ConversePro launch"). Which chunks does hybrid find that a single search misses?
 2. **Chunk size experiment.** Re-ingest with `CHUNK_MAX_TOKENS=128`, and then with `1024` (use `--clean`). Ask the same 5 questions each time. How do answer quality and citations change?
 3. **Dimensions.** Use a new `PINECONE_INDEX_NAME` with `EMBEDDING_DIMENSION=3072`. Compare result scores and Pinecone storage usage.
 4. **Embedding models.** Switch to `gemini-embedding-001` (new index name). Read how `GeminiEmbedder` switches to `task_type`. Do the results differ?
 5. **Metadata filtering.** Add an optional `source: str | None` parameter to the tool and pass `filter={"source": {"$eq": source}}` to `index.query()`, so the user can say "only search the team handbook".
 6. **Better citations.** Return the chunk's `headings` in `format_results_for_llm()` and update the prompt so answers cite the section as well as the document.
 7. **Audio without PyTorch.** Gemini models accept audio input. Write `transcribe(path) -> str` using `client.aio.models.generate_content` with the audio file, then feed the transcript into the Markdown path of the pipeline.
-8. **Build fusion and compare.** Add a `"hybrid"` mode that runs both searches concurrently (`asyncio.gather`), merges them with Reciprocal Rank Fusion (`score(chunk) = Σ 1/(60 + rank)` over both lists), then reranks the merged list. Using your evaluation set from Exercise 9, compare quality and API calls against the keyword-first routing.
+8. **Tune the fusion.** Change `RRF_K` to 1, 60 and 1000 and print the merged candidate order from `hybrid_search()` before reranking. Then implement *weighted* RRF: multiply each list's contribution by a weight, e.g. 0.3 keyword / 0.7 semantic. Using your evaluation set from Exercise 9, does favouring one side help?
 9. **Evaluation.** Write 20 question/expected-source pairs. Script a loop that calls `search_documents` and computes *hit rate @5* (does the expected source appear in the top 5?). Use it to judge exercises 2–4 with numbers instead of gut feeling.
 10. **Web UI.** Pydantic AI agents have `agent.to_web()`, and FastAPI also works. Build a small web chat that reuses `create_agent` and `create_dependencies`.
 
@@ -637,9 +654,9 @@ Each exercise builds on the code above and is roughly ordered by difficulty.
 | **Embedding** | A vector of numbers representing the meaning of a text |
 | **Dense vector** | An embedding where every position has a value. Captures meaning |
 | **Sparse vector** | A vector that is almost all zeros. The non-zero positions are important words and their weights. Captures keywords |
-| **Fallback / routing** | Trying a cheap method first and switching to another only when the first one isn't good enough |
-| **Relevance threshold** | The minimum rerank score for keyword results to be accepted |
-| **Hybrid search** | Running dense and sparse search together and merging the results (not used here; see Exercise 8) |
+| **Hybrid search** | Running dense (semantic) and sparse (keyword) search together and merging the results |
+| **RRF** | Reciprocal Rank Fusion: merges ranked lists using `Σ 1/(k + rank)`, ignoring raw scores |
+| **Fallback / routing** | Trying a cheap method first and switching to another only when it isn't good enough (`search_type="fallback"`) |
 | **BM25** | The classic keyword-relevance formula. Sparse models are a learned version of the same idea |
 | **Bi-encoder** | Embeds query and document separately. Fast, used for stage 1 |
 | **Cross-encoder / reranker** | Scores a (query, document) pair together. Accurate, used for stage 2 |
@@ -656,4 +673,4 @@ Each exercise builds on the code above and is roughly ordered by difficulty.
 
 ### Credits
 
-Based on [coleam00/MongoDB-RAG-Agent](https://github.com/coleam00/MongoDB-RAG-Agent), which used MongoDB Atlas vector + full-text search merged with RRF. Rebuilt on Gemini and Pinecone (keyword search with a semantic fallback, plus reranking) with a CPU-only Docling pipeline for teaching.
+Based on [coleam00/MongoDB-RAG-Agent](https://github.com/coleam00/MongoDB-RAG-Agent), which used MongoDB Atlas vector + full-text search merged with RRF. Rebuilt on Gemini and Pinecone (hybrid search: dense + sparse indexes, RRF, reranking) with a CPU-only Docling pipeline for teaching.
