@@ -36,12 +36,20 @@ class Settings(BaseSettings):
 
     # --- Pinecone (vector database + hosted reranker) -------------------------------------
     pinecone_api_key: str = Field(..., description="API key from https://app.pinecone.io")
-    pinecone_index_name: str = Field(default="rag-agent", description="Pinecone index name")
+    pinecone_index_name: str = Field(
+        default="rag-agent", description="Dense index (Gemini embeddings, semantic search)"
+    )
+    pinecone_sparse_index_name: str = Field(
+        default="rag-agent-sparse", description="Sparse index (keyword search)"
+    )
     pinecone_namespace: str = Field(
         default="documents", description="Namespace inside the index that holds our chunks"
     )
     pinecone_cloud: str = Field(default="aws", description="Serverless cloud (aws/gcp/azure)")
     pinecone_region: str = Field(default="us-east-1", description="Serverless region")
+    sparse_model: str = Field(
+        default="pinecone-sparse-english-v0", description="Pinecone-hosted keyword model"
+    )
     rerank_model: str = Field(
         default="bge-reranker-v2-m3", description="Pinecone-hosted reranking model"
     )
@@ -49,7 +57,10 @@ class Settings(BaseSettings):
     # --- Retrieval ------------------------------------------------------------------------
     retrieval_candidates: int = Field(
         default=20,
-        description="Stage 1: how many chunks to fetch from Pinecone before reranking",
+        description="Stage 1: how many chunks EACH search (semantic, keyword) fetches",
+    )
+    rrf_k: int = Field(
+        default=60, description="Reciprocal Rank Fusion constant (60 is the standard value)"
     )
     default_match_count: int = Field(
         default=5, description="Stage 2: how many chunks to keep after reranking"

@@ -77,6 +77,7 @@ async def run_turn(
                             console.print(
                                 f"  [cyan]→ {event.part.tool_name}[/cyan] "
                                 f"[dim]query={args.get('query')!r} "
+                                f"type={args.get('search_type', 'hybrid')} "
                                 f"match_count={args.get('match_count', 5)}[/dim]"
                             )
                         elif isinstance(event, FunctionToolResultEvent):
@@ -93,7 +94,9 @@ def show_welcome(settings: Settings) -> None:
             f"[bold]Gemini + Pinecone RAG Agent[/bold]\n\n"
             f"LLM:        {settings.llm_model}\n"
             f"Embeddings: {settings.embedding_model} ({settings.embedding_dimension} dims)\n"
-            f"Index:      {settings.pinecone_index_name} / {settings.pinecone_namespace}\n"
+            f"Indexes:    {settings.pinecone_index_name} (dense) + "
+            f"{settings.pinecone_sparse_index_name} (sparse)\n"
+            f"Search:     hybrid ({settings.sparse_model} keywords + RRF)\n"
             f"Reranker:   {settings.rerank_model}\n\n"
             "Commands: [cyan]clear[/cyan] (forget conversation), [cyan]exit[/cyan]",
             border_style="blue",

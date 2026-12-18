@@ -1,4 +1,4 @@
-"""Ingestion pipeline: files -> Docling -> chunks -> Gemini embeddings -> Pinecone.
+"""Ingestion pipeline: files -> Docling -> chunks -> dense + sparse vectors -> Pinecone.
 
 Run with:
     uv run python -m src.ingestion.ingest                 # ingest ./documents
@@ -27,7 +27,7 @@ from src.ingestion.chunker import (
 )
 from src.providers import get_genai_client
 from src.settings import Settings, get_settings
-from src.vector_store import PineconeStore, VectorRecord
+from src.vector_store import PineconeStore, SparseVector, VectorRecord
 
 console = Console()
 logger = logging.getLogger(__name__)
@@ -91,8 +91,9 @@ def build_records(
     source: str,
     chunks: list[Chunk],
     vectors: list[list[float]],
+    sparse_vectors: list[SparseVector],
 ) -> list[VectorRecord]:
-    """Pair each chunk with its vector and metadata.
+    """Pair each chunk with its dense vector, sparse vector and metadata.
 
     The chunk text is stored in metadata so search results can be shown without a
     second database. Metadata values must be strings, numbers, booleans or lists
@@ -102,6 +103,7 @@ def build_records(
         VectorRecord(
             id=f"{document_id}#{chunk.index:04d}",
             values=vector,
+            sparse=sparse,
             metadata={
                 "document_id": document_id,
                 "title": title,
@@ -112,7 +114,7 @@ def build_records(
                 "text": chunk.text[:_MAX_METADATA_TEXT_CHARS],
             },
         )
-        for chunk, vector in zip(chunks, vectors, strict=True)
+        for chunk, vector, sparse in zip(chunks, vectors, sparse_vectors, strict=True)
     ]
 
 
@@ -124,7 +126,7 @@ async def ingest_file(
     embedder: GeminiEmbedder,
     store: PineconeStore,
 ) -> IngestionResult:
-    """Convert, chunk, embed and store a single file.
+    """Convert, chunk, embed (dense + sparse) and store a single file.
 
     Docling is synchronous and CPU-heavy, so it runs in a worker thread
     (`asyncio.to_thread`) to avoid blocking the event loop.
@@ -139,10 +141,17 @@ async def ingest_file(
 
         document_id = make_document_id(path, root)
         title = extract_title(path, chunks)
-        vectors = await embedder.embed_documents([c.text for c in chunks], [title] * len(chunks))
+        texts = [c.text for c in chunks]
+        # Dense (Gemini, meaning) and sparse (Pinecone, keywords) vectors, computed concurrently.
+        vectors, sparse_vectors = await asyncio.gather(
+            embedder.embed_documents(texts, [title] * len(texts)),
+            store.encode_sparse(texts, input_type="passage"),
+        )
         # Remove old chunks first: if the file got shorter, stale chunks would remain.
         await store.delete_document(document_id)
-        await store.upsert(build_records(document_id, title, source, chunks, vectors))
+        await store.upsert(
+            build_records(document_id, title, source, chunks, vectors, sparse_vectors)
+        )
         return IngestionResult(source, len(chunks), time.perf_counter() - start)
     except Exception as e:  # one bad file must not stop the whole run
         logger.exception("Failed to ingest %s", source)

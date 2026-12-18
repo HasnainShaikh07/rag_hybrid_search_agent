@@ -9,7 +9,7 @@ from src.dependencies import AgentDependencies
 from src.prompts import MAIN_SYSTEM_PROMPT
 from src.providers import get_llm_model
 from src.settings import Settings
-from src.tools import format_results_for_llm, search_documents
+from src.tools import SearchType, format_results_for_llm, search_documents
 
 
 def create_agent(settings: Settings) -> Agent[AgentDependencies, str]:
@@ -34,6 +34,7 @@ async def search_knowledge_base(
     ctx: RunContext[AgentDependencies],
     query: str,
     match_count: int = 5,
+    search_type: SearchType = "hybrid",
 ) -> str:
     """Search the company knowledge base for passages relevant to the query.
 
@@ -41,9 +42,11 @@ async def search_knowledge_base(
         ctx: Run context; `ctx.deps` holds the embedder and vector store.
         query: A focused search query written in natural language.
         match_count: How many passages to return (1-15).
+        search_type: "hybrid" (default, best for most questions), "semantic" (meaning
+            only) or "keyword" (exact words, e.g. names, codes, numbers).
 
     Returns:
         Numbered passages with their source documents.
     """
-    results = await search_documents(ctx.deps, query, match_count)
+    results = await search_documents(ctx.deps, query, match_count, search_type)
     return format_results_for_llm(results)

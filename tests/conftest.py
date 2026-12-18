@@ -6,7 +6,7 @@ import pytest
 
 from src.dependencies import AgentDependencies
 from src.settings import Settings
-from src.vector_store import Match
+from src.vector_store import Match, SparseVector
 
 DOCUMENTS_DIR = Path(__file__).resolve().parent.parent / "documents"
 
@@ -33,22 +33,35 @@ class FakeEmbedder:
 
 
 class FakeStore:
-    """In-memory stand-in for PineconeStore."""
+    """In-memory stand-in for PineconeStore.
+
+    Dense search returns chunks 0, 1, 2, ... (best first); keyword search returns
+    the same chunks in REVERSE order, so tests can see how RRF combines them.
+    """
 
     def __init__(self, matches: list[Match]) -> None:
         self.matches = matches
-        self.query_top_k: int | None = None
-        self.rerank_calls: list[tuple[str, int]] = []
+        self.dense_top_k: int | None = None
+        self.sparse_top_k: int | None = None
+        self.sparse_inputs: list[tuple[list[str], str]] = []
+        self.rerank_calls: list[tuple[str, int, int]] = []  # (query, n_candidates, top_n)
 
-    async def query(self, vector: list[float], top_k: int) -> list[Match]:
-        self.query_top_k = top_k
+    async def query_dense(self, vector: list[float], top_k: int) -> list[Match]:
+        self.dense_top_k = top_k
         return self.matches[:top_k]
 
+    async def encode_sparse(self, texts: list[str], input_type: str) -> list[SparseVector]:
+        self.sparse_inputs.append((texts, input_type))
+        return [SparseVector(indices=[1, 2], values=[0.5, 0.5]) for _ in texts]
+
+    async def query_sparse(self, vector: SparseVector, top_k: int) -> list[Match]:
+        self.sparse_top_k = top_k
+        return list(reversed(self.matches))[:top_k]
+
     async def rerank(self, query: str, matches: list[Match], top_n: int) -> list[Match]:
-        self.rerank_calls.append((query, top_n))
-        # Pretend the reranker prefers the LAST candidates, so we can see it worked.
-        reranked = list(reversed(matches))[:top_n]
-        return [Match(id=m.id, score=0.9, metadata=m.metadata) for m in reranked]
+        self.rerank_calls.append((query, len(matches), top_n))
+        # Pretend the reranker keeps the candidate order, with a high score.
+        return [Match(id=m.id, score=0.9, metadata=m.metadata) for m in matches[:top_n]]
 
 
 def make_match(i: int) -> Match:

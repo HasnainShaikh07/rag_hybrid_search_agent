@@ -58,12 +58,24 @@ async def check() -> bool:
     console.print("[bold]3. Pinecone[/bold]")
     async with PineconeAsyncio(api_key=settings.pinecone_api_key) as pc:
         try:
-            exists = await pc.has_index(settings.pinecone_index_name)
-            state = "exists" if exists else "not created yet (ingestion will create it)"
-            console.print(f"  ✓ Connected. Index '{settings.pinecone_index_name}' {state}")
+            for name in (settings.pinecone_index_name, settings.pinecone_sparse_index_name):
+                exists = await pc.has_index(name)
+                state = "exists" if exists else "not created yet (ingestion will create it)"
+                console.print(f"  ✓ Index '{name}' {state}")
         except Exception as e:
             ok = False
             console.print(f"  [red]✗ {e}[/red]")
+        try:
+            response = await pc.inference.embed(
+                model=settings.sparse_model,
+                inputs=["hello world"],
+                parameters={"input_type": "query", "truncate": "END"},
+            )
+            n = len(response.data[0].sparse_indices)
+            console.print(f"  ✓ Sparse model {settings.sparse_model}: {n} non-zero terms")
+        except Exception as e:
+            ok = False
+            console.print(f"  [red]✗ Sparse model {settings.sparse_model}: {e}[/red]")
 
     console.print(
         "\n[bold green]ALL CHECKS PASSED[/bold green]"
