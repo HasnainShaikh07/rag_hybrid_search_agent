@@ -41,7 +41,7 @@ htmlcov/
 .DS_Store
 
 # UV
-uv.lock
+# uv.lock is committed so students get identical versions
 
 # Logs
 *.log

@@ -1,254 +1,134 @@
-#!/usr/bin/env python3
-"""Conversational CLI with real-time streaming and tool call visibility."""
+"""Interactive chat CLI with streaming output and visible tool calls.
+
+Run with:  uv run python -m src.cli
+"""
 
 import asyncio
-from typing import List
+import logging
 
+from pydantic_ai import Agent
+from pydantic_ai.messages import (
+    FunctionToolCallEvent,
+    FunctionToolResultEvent,
+    ModelMessage,
+    PartDeltaEvent,
+    PartStartEvent,
+    TextPart,
+    TextPartDelta,
+)
 from rich.console import Console
 from rich.panel import Panel
 from rich.prompt import Prompt
 
-from pydantic_ai import Agent
-from pydantic_ai.messages import PartDeltaEvent, PartStartEvent, TextPartDelta
-from pydantic_ai.ag_ui import StateDeps
-from dotenv import load_dotenv
-
-# Import our agent and dependencies
-from src.agent import rag_agent, RAGState
-from src.settings import load_settings
-
-# Load environment variables
-load_dotenv(override=True)
+from src.agent import create_agent
+from src.dependencies import AgentDependencies, create_dependencies
+from src.settings import Settings, get_settings
 
 console = Console()
 
 
-async def stream_agent_interaction(
+async def run_turn(
+    agent: Agent[AgentDependencies, str],
     user_input: str,
-    message_history: List,
-    deps: StateDeps[RAGState]
-) -> tuple[str, List]:
-    """
-    Stream agent interaction with real-time tool call display.
+    deps: AgentDependencies,
+    history: list[ModelMessage],
+) -> list[ModelMessage]:
+    """Run one user turn, streaming text and tool calls to the terminal.
+
+    `agent.iter()` exposes each step of the agent loop as a "node":
+      - ModelRequestNode: the LLM is generating (we stream its text)
+      - CallToolsNode:    the LLM asked for tools (we show which, and with what args)
 
     Args:
-        user_input: The user's input text
-        message_history: List of ModelRequest/ModelResponse objects for conversation context
-        deps: StateDeps with RAG state
+        agent: The RAG agent.
+        user_input: What the user typed.
+        deps: Shared dependencies.
+        history: Previous messages, so the agent remembers the conversation.
 
     Returns:
-        Tuple of (streamed_text, updated_message_history)
+        The full updated message history.
     """
-    try:
-        return await _stream_agent(user_input, deps, message_history)
-    except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
-        import traceback
-        traceback.print_exc()
-        return ("", [])
-
-
-async def _stream_agent(
-    user_input: str,
-    deps: StateDeps[RAGState],
-    message_history: List
-) -> tuple[str, List]:
-    """Stream the agent execution and return response."""
-
-    response_text = ""
-
-    # Stream the agent execution with message history
-    async with rag_agent.iter(
-        user_input,
-        deps=deps,
-        message_history=message_history
-    ) as run:
-
+    async with agent.iter(user_input, deps=deps, message_history=history) as run:
         async for node in run:
+            if Agent.is_model_request_node(node):
+                started = False
+                async with node.stream(run.ctx) as stream:
+                    async for event in stream:
+                        text = ""
+                        if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
+                            text = event.part.content
+                        elif isinstance(event, PartDeltaEvent) and isinstance(
+                            event.delta, TextPartDelta
+                        ):
+                            text = event.delta.content_delta
+                        if text:
+                            if not started:
+                                console.print("[bold blue]Assistant:[/bold blue] ", end="")
+                                started = True
+                            console.print(text, end="", markup=False, highlight=False)
+                if started:
+                    console.print()
 
-            # Handle user prompt node
-            if Agent.is_user_prompt_node(node):
-                pass  # Clean start
-
-            # Handle model request node - stream the thinking process
-            elif Agent.is_model_request_node(node):
-                # Show assistant prefix at the start
-                console.print("[bold blue]Assistant:[/bold blue] ", end="")
-
-                # Stream model request events for real-time text
-                async with node.stream(run.ctx) as request_stream:
-                    async for event in request_stream:
-                        # Handle text part start events
-                        if isinstance(event, PartStartEvent) and event.part.part_kind == 'text':
-                            initial_text = event.part.content
-                            if initial_text:
-                                console.print(initial_text, end="")
-                                response_text += initial_text
-
-                        # Handle text delta events for streaming
-                        elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
-                            delta_text = event.delta.content_delta
-                            if delta_text:
-                                console.print(delta_text, end="")
-                                response_text += delta_text
-
-                # New line after streaming completes
-                console.print()
-
-            # Handle tool calls
             elif Agent.is_call_tools_node(node):
-                # Stream tool execution events
-                async with node.stream(run.ctx) as tool_stream:
-                    async for event in tool_stream:
-                        event_type = type(event).__name__
+                async with node.stream(run.ctx) as stream:
+                    async for event in stream:
+                        if isinstance(event, FunctionToolCallEvent):
+                            args = event.part.args_as_dict()
+                            console.print(
+                                f"  [cyan]→ {event.part.tool_name}[/cyan] "
+                                f"[dim]query={args.get('query')!r} "
+                                f"match_count={args.get('match_count', 5)}[/dim]"
+                            )
+                        elif isinstance(event, FunctionToolResultEvent):
+                            console.print("  [green]✓ search finished[/green]")
 
-                        if event_type == "FunctionToolCallEvent":
-                            # Extract tool name from the event
-                            tool_name = "Unknown Tool"
-                            args = None
-
-                            # Check if the part attribute contains the tool call
-                            if hasattr(event, 'part'):
-                                part = event.part
-
-                                # Check for tool name
-                                if hasattr(part, 'tool_name'):
-                                    tool_name = part.tool_name
-                                elif hasattr(part, 'function_name'):
-                                    tool_name = part.function_name
-                                elif hasattr(part, 'name'):
-                                    tool_name = part.name
-
-                                # Check for arguments
-                                if hasattr(part, 'args'):
-                                    args = part.args
-                                elif hasattr(part, 'arguments'):
-                                    args = part.arguments
-
-                            console.print(f"  [cyan]Calling tool:[/cyan] [bold]{tool_name}[/bold]")
-
-                            # Show search query if it's a search tool
-                            if args and isinstance(args, dict):
-                                if 'query' in args:
-                                    console.print(f"    [dim]Query:[/dim] {args['query']}")
-                                if 'search_type' in args:
-                                    console.print(f"    [dim]Type:[/dim] {args['search_type']}")
-                                if 'match_count' in args:
-                                    console.print(f"    [dim]Results:[/dim] {args['match_count']}")
-                            elif args:
-                                args_str = str(args)
-                                if len(args_str) > 100:
-                                    args_str = args_str[:97] + "..."
-                                console.print(f"    [dim]Args: {args_str}[/dim]")
-
-                        elif event_type == "FunctionToolResultEvent":
-                            console.print(f"  [green]Search completed successfully[/green]")
-
-            # Handle end node
-            elif Agent.is_end_node(node):
-                pass
-
-    # Get new messages from this run to add to history
-    new_messages = run.result.new_messages()
-
-    # Get final output
-    final_output = run.result.output if hasattr(run.result, 'output') else str(run.result)
-    response = response_text.strip() or final_output
-
-    # Return both streamed text and new messages
-    return (response, new_messages)
+    assert run.result is not None
+    return run.result.all_messages()
 
 
-def display_welcome():
-    """Display welcome message with configuration info."""
-    settings = load_settings()
-
-    welcome = Panel(
-        "[bold blue]MongoDB RAG Agent[/bold blue]\n\n"
-        "[green]Intelligent knowledge base search with MongoDB Atlas Vector Search[/green]\n"
-        f"[dim]LLM: {settings.llm_model}[/dim]\n\n"
-        "[dim]Type 'exit' to quit, 'info' for system info, 'clear' to clear screen[/dim]",
-        style="blue",
-        padding=(1, 2)
+def show_welcome(settings: Settings) -> None:
+    """Print the banner with the active configuration."""
+    console.print(
+        Panel(
+            f"[bold]Gemini + Pinecone RAG Agent[/bold]\n\n"
+            f"LLM:        {settings.llm_model}\n"
+            f"Embeddings: {settings.embedding_model} ({settings.embedding_dimension} dims)\n"
+            f"Index:      {settings.pinecone_index_name} / {settings.pinecone_namespace}\n"
+            f"Reranker:   {settings.rerank_model}\n\n"
+            "Commands: [cyan]clear[/cyan] (forget conversation), [cyan]exit[/cyan]",
+            border_style="blue",
+        )
     )
-    console.print(welcome)
-    console.print()
 
 
-async def main():
-    """Main conversation loop."""
+async def main() -> None:
+    """Chat loop."""
+    logging.basicConfig(level=logging.WARNING)
+    settings = get_settings()
+    agent = create_agent(settings)
+    show_welcome(settings)
 
-    # Show welcome
-    display_welcome()
-
-    # Create the state that the agent will use
-    state = RAGState()
-
-    # Create StateDeps wrapper with the state
-    deps = StateDeps[RAGState](state=state)
-
-    console.print("[bold green]✓[/bold green] Search system initialized\n")
-
-    # Initialize message history with proper Pydantic AI message objects
-    message_history = []
-
-    try:
+    async with create_dependencies(settings) as deps:
+        history: list[ModelMessage] = []
         while True:
             try:
-                # Get user input
-                user_input = Prompt.ask("[bold green]You").strip()
-
-                # Handle special commands
-                if user_input.lower() in ['exit', 'quit', 'q']:
-                    console.print("\n[yellow]👋 Goodbye![/yellow]")
-                    break
-
-                elif user_input.lower() == 'info':
-                    settings = load_settings()
-                    console.print(Panel(
-                        f"[cyan]LLM Provider:[/cyan] {settings.llm_provider}\n"
-                        f"[cyan]LLM Model:[/cyan] {settings.llm_model}\n"
-                        f"[cyan]Embedding Model:[/cyan] {settings.embedding_model}\n"
-                        f"[cyan]Default Match Count:[/cyan] {settings.default_match_count}\n"
-                        f"[cyan]Default Text Weight:[/cyan] {settings.default_text_weight}",
-                        title="System Configuration",
-                        border_style="magenta"
-                    ))
-                    continue
-
-                elif user_input.lower() == 'clear':
-                    console.clear()
-                    display_welcome()
-                    continue
-
-                if not user_input:
-                    continue
-
-                # Stream the interaction and get response
-                response_text, new_messages = await stream_agent_interaction(
-                    user_input,
-                    message_history,
-                    deps
-                )
-
-                # Add new messages to history (includes both user prompt and agent response)
-                message_history.extend(new_messages)
-
-                # Add spacing after response
-                console.print()
-
-            except KeyboardInterrupt:
-                console.print("\n[yellow]Use 'exit' to quit[/yellow]")
+                user_input = Prompt.ask("\n[bold green]You[/bold green]").strip()
+            except (KeyboardInterrupt, EOFError):
+                break
+            if user_input.lower() in {"exit", "quit", "q"}:
+                break
+            if user_input.lower() == "clear":
+                history = []
+                console.print("[dim]Conversation cleared.[/dim]")
                 continue
-
-            except Exception as e:
-                console.print(f"[red]Error: {e}[/red]")
-                import traceback
-                traceback.print_exc()
+            if not user_input:
                 continue
+            try:
+                history = await run_turn(agent, user_input, deps, history)
+            except Exception as e:  # show the error but keep the chat alive
+                console.print(f"[red]Error: {type(e).__name__}: {e}[/red]")
 
-    finally:
-        console.print("\n[dim]Goodbye![/dim]")
+    console.print("[dim]Goodbye![/dim]")
 
 
 if __name__ == "__main__":

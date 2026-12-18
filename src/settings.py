@@ -1,104 +1,79 @@
-"""Settings configuration for MongoDB RAG Agent."""
+"""Application settings, loaded from environment variables / the `.env` file.
 
-from pydantic_settings import BaseSettings
-from pydantic import Field, ConfigDict
-from dotenv import load_dotenv
-from typing import Optional
+Every tunable value in the project lives here, so students can experiment by
+editing `.env` instead of touching code.
+"""
 
-# Load environment variables from .env file
-load_dotenv()
+from functools import lru_cache
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    """Application settings with environment variable support."""
+    """Typed configuration for the RAG agent."""
 
-    model_config = ConfigDict(
-        env_file=".env", env_file_encoding="utf-8", case_sensitive=False, extra="ignore"
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
     )
 
-    # MongoDB Configuration
-    mongodb_uri: str = Field(..., description="MongoDB Atlas connection string")
-
-    mongodb_database: str = Field(default="rag_db", description="MongoDB database name")
-
-    mongodb_collection_documents: str = Field(
-        default="documents", description="Collection for source documents"
-    )
-
-    mongodb_collection_chunks: str = Field(
-        default="chunks", description="Collection for document chunks with embeddings"
-    )
-
-    mongodb_vector_index: str = Field(
-        default="vector_index",
-        description="Vector search index name (must be created in Atlas UI)",
-    )
-
-    mongodb_text_index: str = Field(
-        default="text_index",
-        description="Full-text search index name (must be created in Atlas UI)",
-    )
-
-    # LLM Configuration (OpenAI-compatible)
-    llm_provider: str = Field(
-        default="openrouter",
-        description="LLM provider (openai, anthropic, gemini, ollama, etc.)",
-    )
-
-    llm_api_key: str = Field(..., description="API key for the LLM provider")
-
+    # --- Google Gemini (LLM + embeddings) -------------------------------------------------
+    gemini_api_key: str = Field(..., description="API key from https://aistudio.google.com")
     llm_model: str = Field(
-        default="anthropic/claude-haiku-4.5",
-        description="Model to use for search and summarization",
+        default="gemini-3.8-flash", description="Gemini chat model used by the agent"
     )
-
-    llm_base_url: Optional[str] = Field(
-        default="https://openrouter.ai/api/v1",
-        description="Base URL for the LLM API (for OpenAI-compatible providers)",
-    )
-
-    # Embedding Configuration
-    embedding_provider: str = Field(default="openai", description="Embedding provider")
-
-    embedding_api_key: str = Field(..., description="API key for embedding provider")
-
-    embedding_model: str = Field(
-        default="text-embedding-3-small", description="Embedding model to use"
-    )
-
-    embedding_base_url: Optional[str] = Field(
-        default="https://api.openai.com/v1", description="Base URL for embedding API"
-    )
-
+    embedding_model: str = Field(default="gemini-embedding-2", description="Gemini embedding model")
     embedding_dimension: int = Field(
-        default=1536,
-        description="Embedding vector dimension (1536 for text-embedding-3-small)",
+        default=768,
+        description="Vector size. Must match the Pinecone index (768, 1536 or 3072)",
+    )
+    embedding_batch_size: int = Field(
+        default=50, description="How many chunks to embed per Gemini API request"
     )
 
-    # Search Configuration
+    # --- Pinecone (vector database + hosted reranker) -------------------------------------
+    pinecone_api_key: str = Field(..., description="API key from https://app.pinecone.io")
+    pinecone_index_name: str = Field(default="rag-agent", description="Pinecone index name")
+    pinecone_namespace: str = Field(
+        default="documents", description="Namespace inside the index that holds our chunks"
+    )
+    pinecone_cloud: str = Field(default="aws", description="Serverless cloud (aws/gcp/azure)")
+    pinecone_region: str = Field(default="us-east-1", description="Serverless region")
+    rerank_model: str = Field(
+        default="bge-reranker-v2-m3", description="Pinecone-hosted reranking model"
+    )
+
+    # --- Retrieval ------------------------------------------------------------------------
+    retrieval_candidates: int = Field(
+        default=20,
+        description="Stage 1: how many chunks to fetch from Pinecone before reranking",
+    )
     default_match_count: int = Field(
-        default=10, description="Default number of search results to return"
+        default=5, description="Stage 2: how many chunks to keep after reranking"
     )
+    max_match_count: int = Field(default=15, description="Upper bound the agent may request")
 
-    max_match_count: int = Field(
-        default=50, description="Maximum number of search results allowed"
-    )
-
-    default_text_weight: float = Field(
-        default=0.3, description="Default text weight for hybrid search (0-1)"
-    )
+    # --- Chunking -------------------------------------------------------------------------
+    chunk_max_tokens: int = Field(default=512, description="Max tokens per chunk")
 
 
-def load_settings() -> Settings:
-    """Load settings with proper error handling."""
+@lru_cache
+def get_settings() -> Settings:
+    """Load settings once per process and give a friendly error if keys are missing.
+
+    Returns:
+        The cached Settings instance.
+
+    Raises:
+        ValueError: If a required environment variable is missing.
+    """
     try:
-        return Settings()
+        return Settings()  # type: ignore[call-arg]  # values come from the environment
     except Exception as e:
-        error_msg = f"Failed to load settings: {e}"
-        if "mongodb_uri" in str(e).lower():
-            error_msg += "\nMake sure to set MONGODB_URI in your .env file"
-        if "llm_api_key" in str(e).lower():
-            error_msg += "\nMake sure to set LLM_API_KEY in your .env file"
-        if "embedding_api_key" in str(e).lower():
-            error_msg += "\nMake sure to set EMBEDDING_API_KEY in your .env file"
-        raise ValueError(error_msg) from e
+        raise ValueError(
+            f"Could not load settings: {e}\n"
+            "Hint: copy .env.example to .env and fill in GEMINI_API_KEY and PINECONE_API_KEY."
+        ) from e

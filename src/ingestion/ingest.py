@@ -1,714 +1,227 @@
-"""
-Main ingestion script for processing documents into MongoDB vector database.
+"""Ingestion pipeline: files -> Docling -> chunks -> Gemini embeddings -> Pinecone.
 
-This adapts the examples/ingestion/ingest.py pipeline to use MongoDB instead of PostgreSQL,
-changing only the database layer while preserving all document processing logic.
+Run with:
+    uv run python -m src.ingestion.ingest                 # ingest ./documents
+    uv run python -m src.ingestion.ingest -d my_docs      # another folder
+    uv run python -m src.ingestion.ingest --clean         # wipe the namespace first
 """
 
-import os
+import argparse
 import asyncio
 import logging
-import glob
-from pathlib import Path
-from typing import List, Dict, Any, Optional
-from datetime import datetime
-import argparse
+import re
+import time
 from dataclasses import dataclass
+from pathlib import Path
 
-from pymongo import AsyncMongoClient
-from pymongo.errors import ConnectionFailure, ServerSelectionTimeoutError
-from bson import ObjectId
-from dotenv import load_dotenv
+from docling.document_converter import DocumentConverter
+from rich.console import Console
 
-from src.ingestion.chunker import ChunkingConfig, create_chunker, DocumentChunk
-from src.ingestion.embedder import create_embedder
-from src.settings import load_settings
+from src.embeddings import GeminiEmbedder
+from src.ingestion.chunker import (
+    SUPPORTED_EXTENSIONS,
+    Chunk,
+    DocumentChunker,
+    convert_file,
+    create_converter,
+)
+from src.providers import get_genai_client
+from src.settings import Settings, get_settings
+from src.vector_store import PineconeStore, VectorRecord
 
-# Load environment variables
-load_dotenv()
-
+console = Console()
 logger = logging.getLogger(__name__)
 
-
-@dataclass
-class IngestionConfig:
-    """Configuration for document ingestion."""
-    chunk_size: int = 1000
-    chunk_overlap: int = 200
-    max_chunk_size: int = 2000
-    max_tokens: int = 512
+# Pinecone allows 40 KB of metadata per vector; chunk text is far below this.
+_MAX_METADATA_TEXT_CHARS = 30_000
 
 
 @dataclass
 class IngestionResult:
-    """Result of document ingestion."""
-    document_id: str
-    title: str
-    chunks_created: int
-    processing_time_ms: float
-    errors: List[str]
+    """Outcome for one file."""
+
+    source: str
+    chunks: int
+    seconds: float
+    error: str | None = None
 
 
-class DocumentIngestionPipeline:
-    """Pipeline for ingesting documents into MongoDB vector database."""
+def find_documents(folder: Path) -> list[Path]:
+    """List supported files in a folder (recursively), sorted for stable output.
 
-    def __init__(
-        self,
-        config: IngestionConfig,
-        documents_folder: str = "documents",
-        clean_before_ingest: bool = True
-    ):
-        """
-        Initialize ingestion pipeline.
+    Args:
+        folder: Directory to scan.
 
-        Args:
-            config: Ingestion configuration
-            documents_folder: Folder containing documents
-            clean_before_ingest: Whether to clean existing data before ingestion
-        """
-        self.config = config
-        self.documents_folder = documents_folder
-        self.clean_before_ingest = clean_before_ingest
+    Returns:
+        Paths of files whose extension is supported.
+    """
+    return sorted(
+        p for p in folder.rglob("*") if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
+    )
 
-        # Load settings
-        self.settings = load_settings()
 
-        # Initialize MongoDB client and database references
-        self.mongo_client: Optional[AsyncMongoClient] = None
-        self.db: Optional[Any] = None
+def make_document_id(path: Path, root: Path) -> str:
+    """Create a stable, Pinecone-safe id from a file's path.
 
-        # Initialize components
-        self.chunker_config = ChunkingConfig(
-            chunk_size=config.chunk_size,
-            chunk_overlap=config.chunk_overlap,
-            max_chunk_size=config.max_chunk_size,
-            max_tokens=config.max_tokens
-        )
+    Stable ids mean re-ingesting a file overwrites its old chunks instead of
+    creating duplicates.
 
-        self.chunker = create_chunker(self.chunker_config)
-        self.embedder = create_embedder()
+    Args:
+        path: The file.
+        root: The folder being ingested.
 
-        self._initialized = False
+    Returns:
+        e.g. "reports-q4-2024-business-review-pdf"
+    """
+    relative = path.relative_to(root).as_posix().lower()
+    return re.sub(r"[^a-z0-9]+", "-", relative).strip("-")
 
-    async def initialize(self) -> None:
-        """
-        Initialize MongoDB connections.
 
-        Raises:
-            ConnectionFailure: If MongoDB connection fails
-            ServerSelectionTimeoutError: If MongoDB server selection times out
-        """
-        if self._initialized:
-            return
+def extract_title(path: Path, chunks: list[Chunk]) -> str:
+    """Use the first heading if there is one, otherwise a cleaned-up file name."""
+    for chunk in chunks:
+        if chunk.headings:
+            return chunk.headings[0]
+    return path.stem.replace("-", " ").replace("_", " ").title()
 
-        logger.info("Initializing ingestion pipeline...")
 
-        try:
-            # Initialize MongoDB client
-            self.mongo_client = AsyncMongoClient(
-                self.settings.mongodb_uri,
-                serverSelectionTimeoutMS=5000
-            )
-            self.db = self.mongo_client[self.settings.mongodb_database]
+def build_records(
+    document_id: str,
+    title: str,
+    source: str,
+    chunks: list[Chunk],
+    vectors: list[list[float]],
+) -> list[VectorRecord]:
+    """Pair each chunk with its vector and metadata.
 
-            # Verify connection
-            await self.mongo_client.admin.command("ping")
-            logger.info(
-                f"Connected to MongoDB database: {self.settings.mongodb_database}"
-            )
-
-        except (ConnectionFailure, ServerSelectionTimeoutError) as e:
-            logger.exception("mongodb_connection_failed", error=str(e))
-            raise
-
-        self._initialized = True
-        logger.info("Ingestion pipeline initialized")
-
-    async def close(self) -> None:
-        """Close MongoDB connections."""
-        if self._initialized and self.mongo_client:
-            await self.mongo_client.close()
-            self.mongo_client = None
-            self.db = None
-            self._initialized = False
-            logger.info("MongoDB connection closed")
-
-    def _find_document_files(self) -> List[str]:
-        """
-        Find all supported document files in the documents folder.
-
-        Returns:
-            List of file paths
-        """
-        if not os.path.exists(self.documents_folder):
-            logger.error(f"Documents folder not found: {self.documents_folder}")
-            return []
-
-        # Supported file patterns - Docling + text formats + audio
-        patterns = [
-            "*.md", "*.markdown", "*.txt",  # Text formats
-            "*.pdf",  # PDF
-            "*.docx", "*.doc",  # Word
-            "*.pptx", "*.ppt",  # PowerPoint
-            "*.xlsx", "*.xls",  # Excel
-            "*.html", "*.htm",  # HTML
-            "*.mp3", "*.wav", "*.m4a", "*.flac",  # Audio formats
-        ]
-        files = []
-
-        for pattern in patterns:
-            files.extend(
-                glob.glob(
-                    os.path.join(self.documents_folder, "**", pattern),
-                    recursive=True
-                )
-            )
-
-        return sorted(files)
-
-    def _read_document(self, file_path: str) -> tuple[str, Optional[Any]]:
-        """
-        Read document content from file - supports multiple formats via Docling.
-
-        Args:
-            file_path: Path to the document file
-
-        Returns:
-            Tuple of (markdown_content, docling_document).
-            docling_document is None only for text files.
-        """
-        file_ext = os.path.splitext(file_path)[1].lower()
-
-        # Audio formats - transcribe with Whisper ASR
-        audio_formats = ['.mp3', '.wav', '.m4a', '.flac']
-        if file_ext in audio_formats:
-            # Returns tuple: (markdown_content, docling_document)
-            return self._transcribe_audio(file_path)
-
-        # Docling-supported formats (convert to markdown)
-        docling_formats = [
-            '.pdf', '.docx', '.doc', '.pptx', '.ppt',
-            '.xlsx', '.xls', '.html', '.htm',
-            '.md', '.markdown'  # Markdown files for HybridChunker
-        ]
-
-        if file_ext in docling_formats:
-            try:
-                from docling.document_converter import DocumentConverter
-
-                logger.info(
-                    f"Converting {file_ext} file using Docling: "
-                    f"{os.path.basename(file_path)}"
-                )
-
-                converter = DocumentConverter()
-                result = converter.convert(file_path)
-
-                # Export to markdown for consistent processing
-                markdown_content = result.document.export_to_markdown()
-                logger.info(
-                    f"Successfully converted {os.path.basename(file_path)} "
-                    f"to markdown"
-                )
-
-                # Return both markdown and DoclingDocument for HybridChunker
-                return (markdown_content, result.document)
-
-            except Exception as e:
-                logger.error(f"Failed to convert {file_path} with Docling: {e}")
-                # Fall back to raw text if Docling fails
-                logger.warning(f"Falling back to raw text extraction for {file_path}")
-                try:
-                    with open(file_path, 'r', encoding='utf-8') as f:
-                        return (f.read(), None)
-                except Exception:
-                    return (
-                        f"[Error: Could not read file {os.path.basename(file_path)}]",
-                        None
-                    )
-
-        # Text-based formats (read directly)
-        else:
-            try:
-                with open(file_path, 'r', encoding='utf-8') as f:
-                    return (f.read(), None)
-            except UnicodeDecodeError:
-                # Try with different encoding
-                with open(file_path, 'r', encoding='latin-1') as f:
-                    return (f.read(), None)
-
-    def _transcribe_audio(self, file_path: str) -> tuple[str, Optional[Any]]:
-        """
-        Transcribe audio file using Whisper ASR via Docling.
-
-        Args:
-            file_path: Path to the audio file
-
-        Returns:
-            Tuple of (markdown_content, docling_document)
-        """
-        try:
-            from pathlib import Path
-            from docling.document_converter import (
-                DocumentConverter,
-                AudioFormatOption
-            )
-            from docling.datamodel.pipeline_options import AsrPipelineOptions
-            from docling.datamodel import asr_model_specs
-            from docling.datamodel.base_models import InputFormat
-            from docling.pipeline.asr_pipeline import AsrPipeline
-
-            # Use Path object - Docling expects this
-            audio_path = Path(file_path).resolve()
-            logger.info(
-                f"Transcribing audio file using Whisper Turbo: {audio_path.name}"
-            )
-
-            # Verify file exists
-            if not audio_path.exists():
-                raise FileNotFoundError(f"Audio file not found: {audio_path}")
-
-            # Configure ASR pipeline with Whisper Turbo model
-            pipeline_options = AsrPipelineOptions()
-            pipeline_options.asr_options = asr_model_specs.WHISPER_TURBO
-
-            converter = DocumentConverter(
-                format_options={
-                    InputFormat.AUDIO: AudioFormatOption(
-                        pipeline_cls=AsrPipeline,
-                        pipeline_options=pipeline_options,
-                    )
-                }
-            )
-
-            # Transcribe the audio file
-            result = converter.convert(audio_path)
-
-            # Export to markdown with timestamps
-            markdown_content = result.document.export_to_markdown()
-            logger.info(f"Successfully transcribed {os.path.basename(file_path)}")
-
-            # Return both markdown and DoclingDocument for HybridChunker
-            return (markdown_content, result.document)
-
-        except Exception as e:
-            logger.error(f"Failed to transcribe {file_path} with Whisper ASR: {e}")
-            return (
-                f"[Error: Could not transcribe audio file "
-                f"{os.path.basename(file_path)}]",
-                None
-            )
-
-    def _extract_title(self, content: str, file_path: str) -> str:
-        """
-        Extract title from document content or filename.
-
-        Args:
-            content: Document content
-            file_path: Path to the document file
-
-        Returns:
-            Document title
-        """
-        # Try to find markdown title
-        lines = content.split('\n')
-        for line in lines[:10]:  # Check first 10 lines
-            line = line.strip()
-            if line.startswith('# '):
-                return line[2:].strip()
-
-        # Fallback to filename
-        return os.path.splitext(os.path.basename(file_path))[0]
-
-    def _extract_document_metadata(
-        self,
-        content: str,
-        file_path: str
-    ) -> Dict[str, Any]:
-        """
-        Extract metadata from document content.
-
-        Args:
-            content: Document content
-            file_path: Path to the document file
-
-        Returns:
-            Document metadata dictionary
-        """
-        metadata = {
-            "file_path": file_path,
-            "file_size": len(content),
-            "ingestion_date": datetime.now().isoformat()
-        }
-
-        # Try to extract YAML frontmatter
-        if content.startswith('---'):
-            try:
-                import yaml
-                end_marker = content.find('\n---\n', 4)
-                if end_marker != -1:
-                    frontmatter = content[4:end_marker]
-                    yaml_metadata = yaml.safe_load(frontmatter)
-                    if isinstance(yaml_metadata, dict):
-                        metadata.update(yaml_metadata)
-            except ImportError:
-                logger.warning(
-                    "PyYAML not installed, skipping frontmatter extraction"
-                )
-            except Exception as e:
-                logger.warning(f"Failed to parse frontmatter: {e}")
-
-        # Extract some basic metadata from content
-        lines = content.split('\n')
-        metadata['line_count'] = len(lines)
-        metadata['word_count'] = len(content.split())
-
-        return metadata
-
-    async def _save_to_mongodb(
-        self,
-        title: str,
-        source: str,
-        content: str,
-        chunks: List[DocumentChunk],
-        metadata: Dict[str, Any]
-    ) -> str:
-        """
-        Save document and chunks to MongoDB.
-
-        Args:
-            title: Document title
-            source: Document source path
-            content: Document content
-            chunks: List of document chunks with embeddings
-            metadata: Document metadata
-
-        Returns:
-            Document ID (ObjectId as string)
-
-        Raises:
-            Exception: If MongoDB operations fail
-        """
-        # Get collection references
-        documents_collection = self.db[
-            self.settings.mongodb_collection_documents
-        ]
-        chunks_collection = self.db[self.settings.mongodb_collection_chunks]
-
-        # Insert document
-        document_dict = {
-            "title": title,
-            "source": source,
-            "content": content,
-            "metadata": metadata,
-            "created_at": datetime.now()
-        }
-
-        document_result = await documents_collection.insert_one(document_dict)
-        document_id = document_result.inserted_id
-
-        logger.info(f"Inserted document with ID: {document_id}")
-
-        # Insert chunks with embeddings as Python lists
-        chunk_dicts = []
-        for chunk in chunks:
-            chunk_dict = {
+    The chunk text is stored in metadata so search results can be shown without a
+    second database. Metadata values must be strings, numbers, booleans or lists
+    of strings.
+    """
+    return [
+        VectorRecord(
+            id=f"{document_id}#{chunk.index:04d}",
+            values=vector,
+            metadata={
                 "document_id": document_id,
-                "content": chunk.content,
-                "embedding": chunk.embedding,  # Python list, NOT string!
+                "title": title,
+                "source": source,
                 "chunk_index": chunk.index,
-                "metadata": chunk.metadata,
                 "token_count": chunk.token_count,
-                "created_at": datetime.now()
-            }
-            chunk_dicts.append(chunk_dict)
-
-        # Batch insert with ordered=False for partial success
-        if chunk_dicts:
-            await chunks_collection.insert_many(chunk_dicts, ordered=False)
-            logger.info(f"Inserted {len(chunk_dicts)} chunks")
-
-        return str(document_id)
-
-    async def _clean_databases(self) -> None:
-        """Clean existing data from MongoDB collections."""
-        logger.warning("Cleaning existing data from MongoDB...")
-
-        # Get collection references
-        documents_collection = self.db[
-            self.settings.mongodb_collection_documents
-        ]
-        chunks_collection = self.db[self.settings.mongodb_collection_chunks]
-
-        # Delete all chunks first (to respect FK relationships)
-        chunks_result = await chunks_collection.delete_many({})
-        logger.info(f"Deleted {chunks_result.deleted_count} chunks")
-
-        # Delete all documents
-        docs_result = await documents_collection.delete_many({})
-        logger.info(f"Deleted {docs_result.deleted_count} documents")
-
-    async def _ingest_single_document(self, file_path: str) -> IngestionResult:
-        """
-        Ingest a single document.
-
-        Args:
-            file_path: Path to the document file
-
-        Returns:
-            Ingestion result
-        """
-        start_time = datetime.now()
-
-        # Read document (returns tuple: content, docling_doc)
-        document_content, docling_doc = self._read_document(file_path)
-        document_title = self._extract_title(document_content, file_path)
-        document_source = os.path.relpath(file_path, self.documents_folder)
-
-        # Extract metadata from content
-        document_metadata = self._extract_document_metadata(
-            document_content,
-            file_path
+                "headings": chunk.headings,
+                "text": chunk.text[:_MAX_METADATA_TEXT_CHARS],
+            },
         )
+        for chunk, vector in zip(chunks, vectors, strict=True)
+    ]
 
-        logger.info(f"Processing document: {document_title}")
 
-        # Chunk the document - pass DoclingDocument for HybridChunker
-        chunks = await self.chunker.chunk_document(
-            content=document_content,
-            title=document_title,
-            source=document_source,
-            metadata=document_metadata,
-            docling_doc=docling_doc  # Pass DoclingDocument for HybridChunker
-        )
+async def ingest_file(
+    path: Path,
+    root: Path,
+    converter: DocumentConverter,
+    chunker: DocumentChunker,
+    embedder: GeminiEmbedder,
+    store: PineconeStore,
+) -> IngestionResult:
+    """Convert, chunk, embed and store a single file.
 
+    Docling is synchronous and CPU-heavy, so it runs in a worker thread
+    (`asyncio.to_thread`) to avoid blocking the event loop.
+    """
+    start = time.perf_counter()
+    source = path.relative_to(root).as_posix()
+    try:
+        document = await asyncio.to_thread(convert_file, converter, path)
+        chunks = await asyncio.to_thread(chunker.chunk, document)
         if not chunks:
-            logger.warning(f"No chunks created for {document_title}")
-            return IngestionResult(
-                document_id="",
-                title=document_title,
-                chunks_created=0,
-                processing_time_ms=(
-                    datetime.now() - start_time
-                ).total_seconds() * 1000,
-                errors=["No chunks created"]
-            )
+            return IngestionResult(source, 0, time.perf_counter() - start, "no text extracted")
 
-        logger.info(f"Created {len(chunks)} chunks")
+        document_id = make_document_id(path, root)
+        title = extract_title(path, chunks)
+        vectors = await embedder.embed_documents([c.text for c in chunks], [title] * len(chunks))
+        # Remove old chunks first: if the file got shorter, stale chunks would remain.
+        await store.delete_document(document_id)
+        await store.upsert(build_records(document_id, title, source, chunks, vectors))
+        return IngestionResult(source, len(chunks), time.perf_counter() - start)
+    except Exception as e:  # one bad file must not stop the whole run
+        logger.exception("Failed to ingest %s", source)
+        return IngestionResult(source, 0, time.perf_counter() - start, f"{type(e).__name__}: {e}")
 
-        # Generate embeddings
-        embedded_chunks = await self.embedder.embed_chunks(chunks)
-        logger.info(f"Generated embeddings for {len(embedded_chunks)} chunks")
 
-        # Save to MongoDB
-        document_id = await self._save_to_mongodb(
-            document_title,
-            document_source,
-            document_content,
-            embedded_chunks,
-            document_metadata
-        )
+async def run_ingestion(folder: Path, clean: bool, settings: Settings) -> list[IngestionResult]:
+    """Ingest every supported file in `folder`.
 
-        logger.info(f"Saved document to MongoDB with ID: {document_id}")
+    Args:
+        folder: Directory with documents.
+        clean: Delete everything in the namespace before ingesting.
+        settings: Application settings.
 
-        # Calculate processing time
-        processing_time = (
-            datetime.now() - start_time
-        ).total_seconds() * 1000
+    Returns:
+        One result per file.
+    """
+    files = find_documents(folder)
+    if not files:
+        console.print(f"[yellow]No supported files found in {folder}[/yellow]")
+        return []
 
-        return IngestionResult(
-            document_id=document_id,
-            title=document_title,
-            chunks_created=len(chunks),
-            processing_time_ms=processing_time,
-            errors=[]
-        )
+    console.print(f"Found [bold]{len(files)}[/bold] files in {folder}")
+    converter = create_converter()
+    chunker = DocumentChunker(max_tokens=settings.chunk_max_tokens)
+    embedder = GeminiEmbedder(
+        client=get_genai_client(settings),
+        model=settings.embedding_model,
+        dimension=settings.embedding_dimension,
+        batch_size=settings.embedding_batch_size,
+    )
 
-    async def ingest_documents(
-        self,
-        progress_callback: Optional[callable] = None
-    ) -> List[IngestionResult]:
-        """
-        Ingest all documents from the documents folder.
+    store = PineconeStore(settings)
+    try:
+        await store.connect(create_if_missing=True)
+        if clean:
+            console.print("[yellow]Deleting existing vectors in namespace...[/yellow]")
+            await store.delete_all()
 
-        Args:
-            progress_callback: Optional callback for progress updates
-
-        Returns:
-            List of ingestion results
-        """
-        if not self._initialized:
-            await self.initialize()
-
-        # Clean existing data if requested
-        if self.clean_before_ingest:
-            await self._clean_databases()
-
-        # Find all supported document files
-        document_files = self._find_document_files()
-
-        if not document_files:
-            logger.warning(
-                f"No supported document files found in {self.documents_folder}"
-            )
-            return []
-
-        logger.info(f"Found {len(document_files)} document files to process")
-
-        results = []
-
-        for i, file_path in enumerate(document_files):
-            try:
-                logger.info(
-                    f"Processing file {i+1}/{len(document_files)}: {file_path}"
-                )
-
-                result = await self._ingest_single_document(file_path)
-                results.append(result)
-
-                if progress_callback:
-                    progress_callback(i + 1, len(document_files))
-
-            except Exception as e:
-                logger.exception(f"Failed to process {file_path}: {e}")
-                results.append(IngestionResult(
-                    document_id="",
-                    title=os.path.basename(file_path),
-                    chunks_created=0,
-                    processing_time_ms=0,
-                    errors=[str(e)]
-                ))
-
-        # Log summary
-        total_chunks = sum(r.chunks_created for r in results)
-        total_errors = sum(len(r.errors) for r in results)
-
-        logger.info(
-            f"Ingestion complete: {len(results)} documents, "
-            f"{total_chunks} chunks, {total_errors} errors"
-        )
-
+        results: list[IngestionResult] = []
+        for i, path in enumerate(files, 1):
+            console.print(f"[{i}/{len(files)}] {path.name} ... ", end="")
+            result = await ingest_file(path, folder, converter, chunker, embedder, store)
+            if result.error:
+                console.print(f"[red]failed ({result.error})[/red]")
+            else:
+                console.print(f"[green]{result.chunks} chunks[/green] in {result.seconds:.1f}s")
+            results.append(result)
         return results
+    finally:
+        await store.close()
 
 
-async def main() -> None:
-    """Main function for running ingestion."""
-    parser = argparse.ArgumentParser(
-        description="Ingest documents into MongoDB vector database"
-    )
-    parser.add_argument(
-        "--documents", "-d",
-        default="documents",
-        help="Documents folder path"
-    )
-    parser.add_argument(
-        "--no-clean",
-        action="store_true",
-        help="Skip cleaning existing data before ingestion"
-    )
-    parser.add_argument(
-        "--chunk-size",
-        type=int,
-        default=1000,
-        help="Chunk size for splitting documents"
-    )
-    parser.add_argument(
-        "--chunk-overlap",
-        type=int,
-        default=200,
-        help="Chunk overlap size"
-    )
-    parser.add_argument(
-        "--max-tokens",
-        type=int,
-        default=512,
-        help="Maximum tokens per chunk for embeddings"
-    )
-    parser.add_argument(
-        "--verbose", "-v",
-        action="store_true",
-        help="Enable verbose logging"
-    )
-
+def main() -> None:
+    """Command-line entry point."""
+    parser = argparse.ArgumentParser(description="Ingest documents into Pinecone")
+    parser.add_argument("-d", "--documents", default="documents", help="Folder to ingest")
+    parser.add_argument("--clean", action="store_true", help="Delete existing vectors first")
     args = parser.parse_args()
 
-    # Configure logging
-    log_level = logging.DEBUG if args.verbose else logging.INFO
-    logging.basicConfig(
-        level=log_level,
-        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    logging.basicConfig(level=logging.WARNING)
+    # Docling warns that no OCR engine is installed; that is intentional here.
+    logging.getLogger("docling").setLevel(logging.ERROR)
+
+    folder = Path(args.documents).resolve()
+    if not folder.is_dir():
+        raise SystemExit(f"Folder not found: {folder}")
+
+    results = asyncio.run(run_ingestion(folder, args.clean, get_settings()))
+    ok = [r for r in results if not r.error]
+    console.print(
+        f"\n[bold]Done:[/bold] {len(ok)}/{len(results)} files, "
+        f"{sum(r.chunks for r in ok)} chunks stored."
     )
-
-    # Create ingestion configuration
-    config = IngestionConfig(
-        chunk_size=args.chunk_size,
-        chunk_overlap=args.chunk_overlap,
-        max_chunk_size=args.chunk_size * 2,
-        max_tokens=args.max_tokens
+    console.print(
+        "[dim]Note: Pinecone is eventually consistent; new vectors may take a few "
+        "seconds to become searchable.[/dim]"
     )
-
-    # Create and run pipeline - clean by default unless --no-clean is specified
-    pipeline = DocumentIngestionPipeline(
-        config=config,
-        documents_folder=args.documents,
-        clean_before_ingest=not args.no_clean  # Clean by default
-    )
-
-    def progress_callback(current: int, total: int) -> None:
-        print(f"Progress: {current}/{total} documents processed")
-
-    try:
-        start_time = datetime.now()
-
-        results = await pipeline.ingest_documents(progress_callback)
-
-        end_time = datetime.now()
-        total_time = (end_time - start_time).total_seconds()
-
-        # Print summary
-        print("\n" + "="*50)
-        print("INGESTION SUMMARY")
-        print("="*50)
-        print(f"Documents processed: {len(results)}")
-        print(f"Total chunks created: {sum(r.chunks_created for r in results)}")
-        print(f"Total errors: {sum(len(r.errors) for r in results)}")
-        print(f"Total processing time: {total_time:.2f} seconds")
-        print()
-
-        # Print individual results
-        for result in results:
-            status = "[OK]" if not result.errors else "[FAILED]"
-            print(f"{status} {result.title}: {result.chunks_created} chunks")
-
-            if result.errors:
-                for error in result.errors:
-                    print(f"  Error: {error}")
-
-        # Print next steps
-        print("\n" + "="*50)
-        print("NEXT STEPS")
-        print("="*50)
-        print("1. Create vector search index in Atlas UI:")
-        print("   - Index name: vector_index")
-        print("   - Collection: chunks")
-        print("   - Field: embedding")
-        print("   - Dimensions: 1536 (for text-embedding-3-small)")
-        print()
-        print("2. Create text search index in Atlas UI:")
-        print("   - Index name: text_index")
-        print("   - Collection: chunks")
-        print("   - Field: content")
-        print()
-        print("See .claude/reference/mongodb-patterns.md for detailed instructions")
-
-    except KeyboardInterrupt:
-        print("\nIngestion interrupted by user")
-    except Exception as e:
-        logger.exception(f"Ingestion failed: {e}")
-        raise
-    finally:
-        await pipeline.close()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

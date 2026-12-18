@@ -1,0 +1,80 @@
+"""Shared fixtures. Every test runs offline: Gemini and Pinecone are replaced by fakes."""
+
+from pathlib import Path
+
+import pytest
+
+from src.dependencies import AgentDependencies
+from src.settings import Settings
+from src.vector_store import Match
+
+DOCUMENTS_DIR = Path(__file__).resolve().parent.parent / "documents"
+
+
+@pytest.fixture
+def settings() -> Settings:
+    """Settings with dummy keys, ignoring any real .env file."""
+    return Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        gemini_api_key="test-gemini-key",
+        pinecone_api_key="test-pinecone-key",
+    )
+
+
+class FakeEmbedder:
+    """Returns a fixed vector and records the queries it saw."""
+
+    def __init__(self) -> None:
+        self.queries: list[str] = []
+
+    async def embed_query(self, query: str) -> list[float]:
+        self.queries.append(query)
+        return [0.1, 0.2, 0.3]
+
+
+class FakeStore:
+    """In-memory stand-in for PineconeStore."""
+
+    def __init__(self, matches: list[Match]) -> None:
+        self.matches = matches
+        self.query_top_k: int | None = None
+        self.rerank_calls: list[tuple[str, int]] = []
+
+    async def query(self, vector: list[float], top_k: int) -> list[Match]:
+        self.query_top_k = top_k
+        return self.matches[:top_k]
+
+    async def rerank(self, query: str, matches: list[Match], top_n: int) -> list[Match]:
+        self.rerank_calls.append((query, top_n))
+        # Pretend the reranker prefers the LAST candidates, so we can see it worked.
+        reranked = list(reversed(matches))[:top_n]
+        return [Match(id=m.id, score=0.9, metadata=m.metadata) for m in reranked]
+
+
+def make_match(i: int) -> Match:
+    return Match(
+        id=f"doc#{i:04d}",
+        score=1.0 - i / 100,
+        metadata={"title": f"Doc {i}", "source": f"doc{i}.md", "text": f"chunk text {i}"},
+    )
+
+
+@pytest.fixture
+def fake_store() -> FakeStore:
+    return FakeStore([make_match(i) for i in range(30)])
+
+
+@pytest.fixture
+def fake_embedder() -> FakeEmbedder:
+    return FakeEmbedder()
+
+
+@pytest.fixture
+def deps(
+    settings: Settings, fake_embedder: FakeEmbedder, fake_store: FakeStore
+) -> AgentDependencies:
+    return AgentDependencies(
+        settings=settings,
+        embedder=fake_embedder,  # type: ignore[arg-type]
+        store=fake_store,  # type: ignore[arg-type]
+    )

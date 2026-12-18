@@ -1,1 +1,1 @@
-"""MongoDB RAG Agent - Intelligent Knowledge Base Search."""
+"""Gemini + Pinecone RAG agent."""
