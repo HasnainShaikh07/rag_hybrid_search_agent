@@ -5,8 +5,13 @@ Run with:  uv run python -m src.cli
 
 import asyncio
 import logging
+import os
 
-from pydantic_ai import Agent
+# Keep the chat clean: no Pydantic AI startup banner or daily update check.
+os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
+os.environ.setdefault("PYDANTIC_AI_NO_VERSION_CHECK", "1")
+
+from pydantic_ai import Agent  # noqa: E402  (must come after the env vars above)
 from pydantic_ai.messages import (
     FunctionToolCallEvent,
     FunctionToolResultEvent,
@@ -77,11 +82,13 @@ async def run_turn(
                             console.print(
                                 f"  [cyan]→ {event.part.tool_name}[/cyan] "
                                 f"[dim]query={args.get('query')!r} "
-                                f"type={args.get('search_type', 'hybrid')} "
+                                f"type={args.get('search_type', 'auto')} "
                                 f"match_count={args.get('match_count', 5)}[/dim]"
                             )
                         elif isinstance(event, FunctionToolResultEvent):
-                            console.print("  [green]✓ search finished[/green]")
+                            content = event.part.content
+                            first_line = content.splitlines()[0] if isinstance(content, str) else ""
+                            console.print(f"  [green]✓ {first_line}[/green]")
 
     assert run.result is not None
     return run.result.all_messages()
@@ -96,7 +103,8 @@ def show_welcome(settings: Settings) -> None:
             f"Embeddings: {settings.embedding_model} ({settings.embedding_dimension} dims)\n"
             f"Indexes:    {settings.pinecone_index_name} (dense) + "
             f"{settings.pinecone_sparse_index_name} (sparse)\n"
-            f"Search:     hybrid ({settings.sparse_model} keywords + RRF)\n"
+            f"Search:     keyword first ({settings.sparse_model}), semantic fallback "
+            f"if best rerank score < {settings.relevance_threshold}\n"
             f"Reranker:   {settings.rerank_model}\n\n"
             "Commands: [cyan]clear[/cyan] (forget conversation), [cyan]exit[/cyan]",
             border_style="blue",

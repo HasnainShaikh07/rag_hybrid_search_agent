@@ -34,7 +34,7 @@ async def search_knowledge_base(
     ctx: RunContext[AgentDependencies],
     query: str,
     match_count: int = 5,
-    search_type: SearchType = "hybrid",
+    search_type: SearchType = "auto",
 ) -> str:
     """Search the company knowledge base for passages relevant to the query.
 
@@ -42,8 +42,9 @@ async def search_knowledge_base(
         ctx: Run context; `ctx.deps` holds the embedder and vector store.
         query: A focused search query written in natural language.
         match_count: How many passages to return (1-15).
-        search_type: "hybrid" (default, best for most questions), "semantic" (meaning
-            only) or "keyword" (exact words, e.g. names, codes, numbers).
+        search_type: "auto" (default: keyword search, falling back to semantic search
+            if nothing relevant is found), "keyword" (exact words only) or "semantic"
+            (meaning only).
 
     Returns:
         Numbered passages with their source documents.

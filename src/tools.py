@@ -1,14 +1,20 @@
-"""Retrieval logic: hybrid search (semantic + keyword) -> RRF merge -> rerank.
+"""Retrieval logic: keyword search first, semantic search as a fallback.
 
 This is the "R" in RAG. It is a plain async function (not tied to the agent), so
 it can be unit-tested and reused from scripts.
 
-    question ─┬─► Gemini embedding ─► dense index  (meaning)  ─┐
-              │                                                 ├─► RRF merge ─► rerank ─► top N
-              └─► sparse encoding ─► sparse index (keywords) ─┘
+    question ─► keyword search ─► rerank ─► best score >= threshold? ── yes ─► use keyword results
+                                                        │
+                                                        no
+                                                        ▼
+                     semantic search (Gemini embedding) ─► rerank ─────────► use semantic results
+
+Why keyword first? Keyword search is cheap (no Gemini call) and precise when the
+question shares words with the answer ("ConversePro launch date"). When it doesn't
+("how do we treat new hires?" vs. a chunk about "onboarding"), the reranker scores
+the keyword hits low, and semantic search, which understands meaning, takes over.
 """
 
-import asyncio
 import logging
 from typing import Literal
 
@@ -19,7 +25,8 @@ from src.vector_store import Match
 
 logger = logging.getLogger(__name__)
 
-SearchType = Literal["hybrid", "semantic", "keyword"]
+SearchType = Literal["auto", "keyword", "semantic"]
+Method = Literal["keyword", "semantic"]
 
 
 class SearchResult(BaseModel):
@@ -29,47 +36,9 @@ class SearchResult(BaseModel):
     document_title: str = Field(..., description="Title of the source document")
     document_source: str = Field(..., description="File path of the source document")
     content: str = Field(..., description="Chunk text")
-    score: float = Field(..., description="Rerank score (0-1), RRF score, or raw search score")
+    score: float = Field(..., description="Rerank relevance score (0-1)")
+    found_by: Method = Field(..., description="Which search produced this chunk")
     headings: list[str] = Field(default_factory=list, description="Section headings")
-
-
-def reciprocal_rank_fusion(result_lists: list[list[Match]], k: int = 60) -> list[Match]:
-    """Merge several ranked lists into one using Reciprocal Rank Fusion (RRF).
-
-    Semantic scores (cosine, ~0-1) and keyword scores (dotproduct, unbounded) are on
-    different scales, so we can't just add them. RRF ignores the raw scores and
-    uses only each chunk's *rank* (position) in each list:
-
-        RRF(chunk) = sum over lists of  1 / (k + rank)      (rank starts at 1)
-
-    A chunk that ranks well in BOTH lists beats one that tops only one list.
-    k=60 is the standard value from Cormack et al. (2009); a larger k flattens the
-    difference between rank 1 and rank 10.
-
-    Args:
-        result_lists: Ranked lists of matches (best first).
-        k: Smoothing constant.
-
-    Returns:
-        Unique matches sorted by fused score (best first), `score` set to the RRF score.
-    """
-    scores: dict[str, float] = {}
-    first_seen: dict[str, Match] = {}
-    for results in result_lists:
-        for rank, match in enumerate(results, start=1):
-            scores[match.id] = scores.get(match.id, 0.0) + 1.0 / (k + rank)
-            first_seen.setdefault(match.id, match)
-
-    ranked_ids = sorted(scores, key=lambda chunk_id: scores[chunk_id], reverse=True)
-    return [
-        Match(id=cid, score=scores[cid], metadata=first_seen[cid].metadata) for cid in ranked_ids
-    ]
-
-
-async def semantic_search(deps: AgentDependencies, query: str, top_k: int) -> list[Match]:
-    """Find chunks with similar MEANING (Gemini embedding -> dense index)."""
-    vector = await deps.embedder.embed_query(query)
-    return await deps.store.query_dense(vector, top_k=top_k)
 
 
 async def keyword_search(deps: AgentDependencies, query: str, top_k: int) -> list[Match]:
@@ -78,25 +47,49 @@ async def keyword_search(deps: AgentDependencies, query: str, top_k: int) -> lis
     return await deps.store.query_sparse(vector, top_k=top_k)
 
 
+async def semantic_search(deps: AgentDependencies, query: str, top_k: int) -> list[Match]:
+    """Find chunks with similar MEANING (Gemini embedding -> dense index)."""
+    vector = await deps.embedder.embed_query(query)
+    return await deps.store.query_dense(vector, top_k=top_k)
+
+
+def is_relevant(results: list[Match], threshold: float) -> bool:
+    """Decide whether reranked results answer the query well enough.
+
+    Raw keyword scores can't tell us this: they grow with word overlap and have no
+    fixed scale. Rerank scores do: they are 0-1, comparable across queries, and
+    come from a model that reads the question and the chunk together.
+
+    Args:
+        results: Reranked matches, best first.
+        threshold: Minimum score for the best match.
+
+    Returns:
+        True if the best match reaches the threshold.
+    """
+    return bool(results) and results[0].score >= threshold
+
+
 async def search_documents(
     deps: AgentDependencies,
     query: str,
     match_count: int | None = None,
-    search_type: SearchType = "hybrid",
-    use_reranker: bool = True,
+    search_type: SearchType = "auto",
 ) -> list[SearchResult]:
     """Retrieve the most relevant chunks for a query.
 
-    Stage 1 (recall):    run semantic and/or keyword search, `retrieval_candidates` each.
-                         In hybrid mode both run concurrently and are merged with RRF.
-    Stage 2 (precision): a cross-encoder reranks the candidates; keep the best `match_count`.
+    - "auto" (default): keyword search first; if its best reranked chunk scores below
+      `relevance_threshold`, fall back to semantic search.
+    - "keyword" / "semantic": run only that search (useful for comparison).
+
+    Every search fetches `retrieval_candidates` chunks, then the reranker keeps the
+    best `match_count`.
 
     Args:
         deps: Agent dependencies (settings, embedder, store).
         query: The search text.
         match_count: Number of results to return (default from settings).
-        search_type: "hybrid" (default), "semantic" or "keyword".
-        use_reranker: Set False to see what stage 1 alone returns.
+        search_type: "auto", "keyword" or "semantic".
 
     Returns:
         Results ordered from most to least relevant.
@@ -105,25 +98,26 @@ async def search_documents(
     match_count = min(match_count or settings.default_match_count, settings.max_match_count)
     top_k = max(settings.retrieval_candidates, match_count)
 
-    if search_type == "semantic":
-        candidates = await semantic_search(deps, query, top_k)
-    elif search_type == "keyword":
+    method: Method
+    if search_type in ("auto", "keyword"):
+        method = "keyword"
         candidates = await keyword_search(deps, query, top_k)
-    else:
-        semantic, keyword = await asyncio.gather(
-            semantic_search(deps, query, top_k), keyword_search(deps, query, top_k)
-        )
-        candidates = reciprocal_rank_fusion([semantic, keyword], k=settings.rrf_k)
-        logger.info(
-            "hybrid: semantic=%d keyword=%d merged=%d", len(semantic), len(keyword), len(candidates)
-        )
+        ranked = await deps.store.rerank(query, candidates, top_n=match_count)
 
-    if use_reranker:
-        final = await deps.store.rerank(query, candidates, top_n=match_count)
+        if search_type == "auto" and not is_relevant(ranked, settings.relevance_threshold):
+            best = f"{ranked[0].score:.2f}" if ranked else "none"
+            logger.info("keyword best score %s < threshold, falling back to semantic", best)
+            method = "semantic"
     else:
-        final = candidates[:match_count]
+        method = "semantic"
 
-    logger.info("search query=%r type=%s returned=%d", query, search_type, len(final))
+    if method == "semantic":
+        candidates = await semantic_search(deps, query, top_k)
+        ranked = await deps.store.rerank(query, candidates, top_n=match_count)
+
+    logger.info(
+        "search query=%r type=%s used=%s returned=%d", query, search_type, method, len(ranked)
+    )
     return [
         SearchResult(
             chunk_id=m.id,
@@ -131,9 +125,10 @@ async def search_documents(
             document_source=str(m.metadata.get("source", "unknown")),
             content=str(m.metadata.get("text", "")),
             score=m.score,
+            found_by=method,
             headings=list(m.metadata.get("headings", [])),
         )
-        for m in final
+        for m in ranked
     ]
 
 
@@ -144,12 +139,13 @@ def format_results_for_llm(results: list[SearchResult]) -> str:
         results: Output of `search_documents`.
 
     Returns:
-        A numbered, source-labelled block of text.
+        A numbered, source-labelled block of text. The first line says which
+        search was used.
     """
     if not results:
         return "No relevant information found in the knowledge base."
 
-    parts = [f"Found {len(results)} relevant chunks:"]
+    parts = [f"Found {len(results)} relevant chunks via {results[0].found_by} search:"]
     for i, r in enumerate(results, 1):
         parts.append(
             f"\n[{i}] Source: {r.document_title} ({r.document_source}) | relevance: {r.score:.2f}"

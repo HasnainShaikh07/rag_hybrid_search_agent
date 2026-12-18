@@ -57,10 +57,14 @@ class Settings(BaseSettings):
     # --- Retrieval ------------------------------------------------------------------------
     retrieval_candidates: int = Field(
         default=20,
-        description="Stage 1: how many chunks EACH search (semantic, keyword) fetches",
+        description="Stage 1: how many chunks a search fetches before reranking",
     )
-    rrf_k: int = Field(
-        default=60, description="Reciprocal Rank Fusion constant (60 is the standard value)"
+    relevance_threshold: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        description="Keyword results are used if the best rerank score reaches this; "
+        "otherwise we fall back to semantic search",
     )
     default_match_count: int = Field(
         default=5, description="Stage 2: how many chunks to keep after reranking"
