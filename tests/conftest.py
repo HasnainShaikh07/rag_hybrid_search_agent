@@ -6,7 +6,7 @@ import pytest
 
 from src.dependencies import AgentDependencies
 from src.settings import Settings
-from src.vector_store import Match, SparseVector
+from src.vector_store import Match
 
 DOCUMENTS_DIR = Path(__file__).resolve().parent.parent / "documents"
 
@@ -17,7 +17,7 @@ def settings() -> Settings:
     return Settings(
         _env_file=None,  # type: ignore[call-arg]
         gemini_api_key="test-gemini-key",
-        pinecone_api_key="test-pinecone-key",
+        database_url="postgresql://test:test@localhost:5432/test",
     )
 
 
@@ -33,39 +33,24 @@ class FakeEmbedder:
 
 
 class FakeStore:
-    """In-memory stand-in for PineconeStore.
+    """In-memory stand-in for PostgresStore.
 
-    Dense search returns chunks 0, 1, 2, ... (best first); keyword search returns
-    the same chunks in REVERSE order, so tests can tell which search was used.
-    Set `rerank_scores` to control the score the reranker gives on each call
-    (one value per call, in order); otherwise every chunk gets 0.9.
+    Semantic search returns chunks 0, 1, 2, ... (best first); keyword search returns
+    the same chunks in REVERSE order (29, 28, ...), so tests can tell them apart.
     """
 
     def __init__(self, matches: list[Match]) -> None:
         self.matches = matches
         self.dense_top_k: int | None = None
-        self.sparse_top_k: int | None = None
-        self.sparse_inputs: list[tuple[list[str], str]] = []
-        self.rerank_calls: list[tuple[str, int, int]] = []  # (query, n_candidates, top_n)
-        self.rerank_scores: list[float] = []
+        self.keyword_queries: list[tuple[str, int]] = []
 
     async def query_dense(self, vector: list[float], top_k: int) -> list[Match]:
         self.dense_top_k = top_k
         return self.matches[:top_k]
 
-    async def encode_sparse(self, texts: list[str], input_type: str) -> list[SparseVector]:
-        self.sparse_inputs.append((texts, input_type))
-        return [SparseVector(indices=[1, 2], values=[0.5, 0.5]) for _ in texts]
-
-    async def query_sparse(self, vector: SparseVector, top_k: int) -> list[Match]:
-        self.sparse_top_k = top_k
+    async def query_keyword(self, query: str, top_k: int) -> list[Match]:
+        self.keyword_queries.append((query, top_k))
         return list(reversed(self.matches))[:top_k]
-
-    async def rerank(self, query: str, matches: list[Match], top_n: int) -> list[Match]:
-        self.rerank_calls.append((query, len(matches), top_n))
-        # Pretend the reranker keeps the candidate order.
-        score = self.rerank_scores.pop(0) if self.rerank_scores else 0.9
-        return [Match(id=m.id, score=score, metadata=m.metadata) for m in matches[:top_n]]
 
 
 def make_match(i: int) -> Match:

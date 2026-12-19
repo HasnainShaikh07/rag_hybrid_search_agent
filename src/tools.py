@@ -1,18 +1,14 @@
-"""Retrieval logic: hybrid search (keyword + semantic) -> RRF merge -> rerank.
+"""Retrieval logic: hybrid search (keyword + semantic) merged with RRF.
 
 This is the "R" in RAG. It is a plain async function (not tied to the agent), so
 it can be unit-tested and reused from scripts.
 
-Default ("hybrid"):
+    question ─┬─► Postgres full-text search (keywords) ─────────────┐
+              │                                                       ├─► RRF merge ─► top N
+              └─► Gemini embedding ─► pgvector search (meaning) ─────┘
 
-    question ─┬─► sparse encoding ──► sparse index (keywords) ─┐
-              │                                                 ├─► RRF merge ─► rerank ─► top N
-              └─► Gemini embedding ─► dense index  (meaning)  ─┘
-
-Other modes, for comparison:
-- "fallback": keyword search first; semantic search only if the keyword hits aren't
-  relevant enough (best rerank score < RELEVANCE_THRESHOLD).
-- "keyword" / "semantic": a single search.
+Like the original MongoDB version of this project, there is no reranker: the RRF
+order decides the final results. (The `main` branch adds a reranker on Pinecone.)
 """
 
 import asyncio
@@ -26,19 +22,20 @@ from src.vector_store import Match
 
 logger = logging.getLogger(__name__)
 
-SearchType = Literal["hybrid", "fallback", "keyword", "semantic"]
-Method = Literal["hybrid", "keyword", "semantic"]
+SearchType = Literal["hybrid", "keyword", "semantic"]
 
 
 class SearchResult(BaseModel):
     """One retrieved chunk."""
 
-    chunk_id: str = Field(..., description="Pinecone record id")
+    chunk_id: str = Field(..., description="Chunk id (primary key in the chunks table)")
     document_title: str = Field(..., description="Title of the source document")
     document_source: str = Field(..., description="File path of the source document")
     content: str = Field(..., description="Chunk text")
-    score: float = Field(..., description="Rerank relevance score (0-1)")
-    found_by: Method = Field(..., description="Which search produced this chunk")
+    score: float = Field(
+        ..., description="RRF score (hybrid), cosine similarity (semantic) or ts_rank (keyword)"
+    )
+    found_by: SearchType = Field(..., description="Which search produced this chunk")
     headings: list[str] = Field(default_factory=list, description="Section headings")
 
 
@@ -46,13 +43,12 @@ class SearchResult(BaseModel):
 
 
 async def keyword_search(deps: AgentDependencies, query: str, top_k: int) -> list[Match]:
-    """Find chunks sharing important WORDS (sparse encoding -> sparse index)."""
-    [vector] = await deps.store.encode_sparse([query], input_type="query")
-    return await deps.store.query_sparse(vector, top_k=top_k)
+    """Find chunks containing the query's WORDS (Postgres full-text search)."""
+    return await deps.store.query_keyword(query, top_k=top_k)
 
 
 async def semantic_search(deps: AgentDependencies, query: str, top_k: int) -> list[Match]:
-    """Find chunks with similar MEANING (Gemini embedding -> dense index)."""
+    """Find chunks with similar MEANING (Gemini embedding -> pgvector)."""
     vector = await deps.embedder.embed_query(query)
     return await deps.store.query_dense(vector, top_k=top_k)
 
@@ -60,9 +56,9 @@ async def semantic_search(deps: AgentDependencies, query: str, top_k: int) -> li
 def reciprocal_rank_fusion(result_lists: list[list[Match]], k: int = 60) -> list[Match]:
     """Merge several ranked lists into one using Reciprocal Rank Fusion (RRF).
 
-    Keyword scores (dotproduct, unbounded) and semantic scores (cosine, ~0-1) are on
-    different scales, so we can't just add them. RRF ignores the raw scores and
-    uses only each chunk's *rank* (position) in each list:
+    Keyword scores (ts_rank) and semantic scores (cosine similarity) are on different
+    scales, so we can't just add them. RRF ignores the raw scores and uses only each
+    chunk's *rank* (position) in each list:
 
         RRF(chunk) = sum over lists of  1 / (k + rank)      (rank starts at 1)
 
@@ -102,22 +98,6 @@ async def hybrid_search(deps: AgentDependencies, query: str, top_k: int) -> list
     return merged
 
 
-def is_relevant(results: list[Match], threshold: float) -> bool:
-    """Decide whether reranked results answer the query well enough ("fallback" mode).
-
-    Raw keyword scores can't tell us this: they grow with word overlap and have no
-    fixed scale. Rerank scores can: they are 0-1 and comparable across queries.
-
-    Args:
-        results: Reranked matches, best first.
-        threshold: Minimum score for the best match.
-
-    Returns:
-        True if the best match reaches the threshold.
-    """
-    return bool(results) and results[0].score >= threshold
-
-
 # ----------------------------------------------------------------------------- entry point
 
 
@@ -129,15 +109,15 @@ async def search_documents(
 ) -> list[SearchResult]:
     """Retrieve the most relevant chunks for a query.
 
-    Stage 1 (recall):    fetch `retrieval_candidates` chunks per search
-                         ("hybrid" runs both searches and merges them with RRF).
-    Stage 2 (precision): a cross-encoder reranks the candidates; keep the best `match_count`.
+    Each search fetches `retrieval_candidates` chunks. In "hybrid" mode both searches
+    run concurrently and RRF merges them; the top `match_count` of the result are
+    returned.
 
     Args:
         deps: Agent dependencies (settings, embedder, store).
         query: The search text.
         match_count: Number of results to return (default from settings).
-        search_type: "hybrid" (default), "fallback", "keyword" or "semantic".
+        search_type: "hybrid" (default), "keyword" or "semantic".
 
     Returns:
         Results ordered from most to least relevant.
@@ -146,32 +126,15 @@ async def search_documents(
     match_count = min(match_count or settings.default_match_count, settings.max_match_count)
     top_k = max(settings.retrieval_candidates, match_count)
 
-    method: Method
     if search_type == "hybrid":
-        method = "hybrid"
-        candidates = await hybrid_search(deps, query, top_k)
-        ranked = await deps.store.rerank(query, candidates, top_n=match_count)
-
-    elif search_type in ("fallback", "keyword"):
-        method = "keyword"
-        candidates = await keyword_search(deps, query, top_k)
-        ranked = await deps.store.rerank(query, candidates, top_n=match_count)
-
-        if search_type == "fallback" and not is_relevant(ranked, settings.relevance_threshold):
-            best = f"{ranked[0].score:.2f}" if ranked else "none"
-            logger.info("keyword best score %s < threshold, falling back to semantic", best)
-            method = "semantic"
-            candidates = await semantic_search(deps, query, top_k)
-            ranked = await deps.store.rerank(query, candidates, top_n=match_count)
-
+        matches = await hybrid_search(deps, query, top_k)
+    elif search_type == "keyword":
+        matches = await keyword_search(deps, query, top_k)
     else:
-        method = "semantic"
-        candidates = await semantic_search(deps, query, top_k)
-        ranked = await deps.store.rerank(query, candidates, top_n=match_count)
+        matches = await semantic_search(deps, query, top_k)
 
-    logger.info(
-        "search query=%r type=%s used=%s returned=%d", query, search_type, method, len(ranked)
-    )
+    final = matches[:match_count]
+    logger.info("search query=%r type=%s returned=%d", query, search_type, len(final))
     return [
         SearchResult(
             chunk_id=m.id,
@@ -179,10 +142,10 @@ async def search_documents(
             document_source=str(m.metadata.get("source", "unknown")),
             content=str(m.metadata.get("text", "")),
             score=m.score,
-            found_by=method,
+            found_by=search_type,
             headings=list(m.metadata.get("headings", [])),
         )
-        for m in ranked
+        for m in final
     ]
 
 
@@ -201,8 +164,6 @@ def format_results_for_llm(results: list[SearchResult]) -> str:
 
     parts = [f"Found {len(results)} relevant chunks via {results[0].found_by} search:"]
     for i, r in enumerate(results, 1):
-        parts.append(
-            f"\n[{i}] Source: {r.document_title} ({r.document_source}) | relevance: {r.score:.2f}"
-        )
+        parts.append(f"\n[{i}] Source: {r.document_title} ({r.document_source})")
         parts.append(r.content)
     return "\n".join(parts)

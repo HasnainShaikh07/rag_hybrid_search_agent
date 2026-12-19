@@ -11,16 +11,16 @@ from dataclasses import dataclass
 from src.embeddings import GeminiEmbedder
 from src.providers import get_genai_client
 from src.settings import Settings, get_settings
-from src.vector_store import PineconeStore
+from src.vector_store import PostgresStore
 
 
 @dataclass
 class AgentDependencies:
-    """Everything a search tool needs: config, an embedder and the vector store."""
+    """Everything a search tool needs: config, an embedder and the database store."""
 
     settings: Settings
     embedder: GeminiEmbedder
-    store: PineconeStore
+    store: PostgresStore
 
 
 @asynccontextmanager
@@ -40,5 +40,5 @@ async def create_dependencies(settings: Settings | None = None) -> AsyncIterator
         dimension=settings.embedding_dimension,
         batch_size=settings.embedding_batch_size,
     )
-    async with PineconeStore(settings) as store:
+    async with PostgresStore(settings) as store:
         yield AgentDependencies(settings=settings, embedder=embedder, store=store)

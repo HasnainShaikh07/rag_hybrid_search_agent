@@ -4,7 +4,6 @@ from pathlib import Path
 
 from src.ingestion.chunker import Chunk
 from src.ingestion.ingest import build_records, extract_title, find_documents, make_document_id
-from src.vector_store import SparseVector
 from tests.conftest import DOCUMENTS_DIR
 
 
@@ -27,12 +26,11 @@ def test_title_prefers_first_heading() -> None:
     assert extract_title(Path("q4-business_review.pdf"), []) == "Q4 Business Review"
 
 
-def test_build_records_ids_and_metadata() -> None:
+def test_build_records_ids_and_fields() -> None:
     chunks = [Chunk(text="hello", index=0, headings=["H"], token_count=1)]
-    sparse = [SparseVector(indices=[7], values=[1.0])]
-    records = build_records("my-doc", "My Doc", "my-doc.md", chunks, [[0.5, 0.5]], sparse)
+    records = build_records("my-doc", chunks, [[0.5, 0.5]])
 
     assert records[0].id == "my-doc#0000"
-    assert records[0].metadata["text"] == "hello"
-    assert records[0].metadata["document_id"] == "my-doc"
-    assert records[0].sparse.indices == [7]
+    assert records[0].content == "hello"
+    assert records[0].embedding == [0.5, 0.5]
+    assert records[0].headings == ["H"]

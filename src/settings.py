@@ -28,49 +28,28 @@ class Settings(BaseSettings):
     embedding_model: str = Field(default="gemini-embedding-2", description="Gemini embedding model")
     embedding_dimension: int = Field(
         default=768,
-        description="Vector size. Must match the Pinecone index (768, 1536 or 3072)",
+        description="Vector size. Must match the database column (768 or 1536; max 2000)",
     )
     embedding_batch_size: int = Field(
         default=50, description="How many chunks to embed per Gemini API request"
     )
 
-    # --- Pinecone (vector database + hosted reranker) -------------------------------------
-    pinecone_api_key: str = Field(..., description="API key from https://app.pinecone.io")
-    pinecone_index_name: str = Field(
-        default="rag-agent", description="Dense index (Gemini embeddings, semantic search)"
-    )
-    pinecone_sparse_index_name: str = Field(
-        default="rag-agent-sparse", description="Sparse index (keyword search)"
-    )
-    pinecone_namespace: str = Field(
-        default="documents", description="Namespace inside the index that holds our chunks"
-    )
-    pinecone_cloud: str = Field(default="aws", description="Serverless cloud (aws/gcp/azure)")
-    pinecone_region: str = Field(default="us-east-1", description="Serverless region")
-    sparse_model: str = Field(
-        default="pinecone-sparse-english-v0", description="Pinecone-hosted keyword model"
-    )
-    rerank_model: str = Field(
-        default="bge-reranker-v2-m3", description="Pinecone-hosted reranking model"
+    # --- PostgreSQL + pgvector (e.g. Supabase) ------------------------------------------
+    database_url: str = Field(
+        ...,
+        description="Postgres connection string, e.g. Supabase's session pooler URL "
+        "postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres",
     )
 
     # --- Retrieval ------------------------------------------------------------------------
     retrieval_candidates: int = Field(
-        default=20,
-        description="Stage 1: how many chunks each search fetches before reranking",
+        default=20, description="How many chunks each search (keyword, semantic) fetches"
     )
     rrf_k: int = Field(
         default=60, description="Reciprocal Rank Fusion constant (60 is the standard value)"
     )
-    relevance_threshold: float = Field(
-        default=0.5,
-        ge=0.0,
-        le=1.0,
-        description="'fallback' mode only: keyword results are used if the best rerank "
-        "score reaches this; otherwise semantic search runs",
-    )
     default_match_count: int = Field(
-        default=5, description="Stage 2: how many chunks to keep after reranking"
+        default=5, description="How many chunks to return after the RRF merge"
     )
     max_match_count: int = Field(default=15, description="Upper bound the agent may request")
 
@@ -93,5 +72,5 @@ def get_settings() -> Settings:
     except Exception as e:
         raise ValueError(
             f"Could not load settings: {e}\n"
-            "Hint: copy .env.example to .env and fill in GEMINI_API_KEY and PINECONE_API_KEY."
+            "Hint: copy .env.example to .env and fill in GEMINI_API_KEY and DATABASE_URL."
         ) from e

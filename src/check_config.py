@@ -1,11 +1,12 @@
-"""Check that `.env` is valid and both APIs are reachable.
+"""Check that `.env` is valid, Gemini is reachable and the database is ready.
 
 Run with:  uv run python -m src.check_config
 """
 
 import asyncio
+from urllib.parse import urlparse
 
-from pinecone import PineconeAsyncio
+import asyncpg
 from rich.console import Console
 
 from src.embeddings import GeminiEmbedder
@@ -35,7 +36,7 @@ async def check() -> bool:
         console.print(f"  [red]✗ {e}[/red]")
         return False
     console.print(f"  ✓ GEMINI_API_KEY   {mask(settings.gemini_api_key)}")
-    console.print(f"  ✓ PINECONE_API_KEY {mask(settings.pinecone_api_key)}")
+    console.print(f"  ✓ DATABASE_URL     host {urlparse(settings.database_url).hostname}")
 
     console.print("[bold]2. Gemini[/bold]")
     client = get_genai_client(settings)
@@ -55,27 +56,35 @@ async def check() -> bool:
         ok = False
         console.print(f"  [red]✗ Embeddings {settings.embedding_model}: {e}[/red]")
 
-    console.print("[bold]3. Pinecone[/bold]")
-    async with PineconeAsyncio(api_key=settings.pinecone_api_key) as pc:
+    console.print("[bold]3. PostgreSQL[/bold]")
+    try:
+        conn = await asyncpg.connect(settings.database_url, statement_cache_size=0)
         try:
-            for name in (settings.pinecone_index_name, settings.pinecone_sparse_index_name):
-                exists = await pc.has_index(name)
-                state = "exists" if exists else "not created yet (ingestion will create it)"
-                console.print(f"  ✓ Index '{name}' {state}")
-        except Exception as e:
-            ok = False
-            console.print(f"  [red]✗ {e}[/red]")
-        try:
-            response = await pc.inference.embed(
-                model=settings.sparse_model,
-                inputs=["hello world"],
-                parameters={"input_type": "query", "truncate": "END"},
+            version = await conn.fetchval("SHOW server_version")
+            console.print(f"  ✓ Connected (PostgreSQL {version})")
+            available = await conn.fetchval(
+                "SELECT default_version FROM pg_available_extensions WHERE name = 'vector'"
             )
-            n = len(response.data[0].sparse_indices)
-            console.print(f"  ✓ Sparse model {settings.sparse_model}: {n} non-zero terms")
-        except Exception as e:
-            ok = False
-            console.print(f"  [red]✗ Sparse model {settings.sparse_model}: {e}[/red]")
+            installed = await conn.fetchval(
+                "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
+            )
+            if installed:
+                console.print(f"  ✓ pgvector {installed} enabled")
+            elif available:
+                console.print(f"  ✓ pgvector {available} available (ingestion will enable it)")
+            else:
+                ok = False
+                console.print("  [red]✗ pgvector is not available on this server[/red]")
+            if await conn.fetchval("SELECT to_regclass('chunks') IS NOT NULL"):
+                n = await conn.fetchval("SELECT count(*) FROM chunks")
+                console.print(f"  ✓ Table 'chunks' exists with {n} chunks")
+            else:
+                console.print("  ✓ Tables not created yet (ingestion will create them)")
+        finally:
+            await conn.close()
+    except Exception as e:
+        ok = False
+        console.print(f"  [red]✗ {type(e).__name__}: {e}[/red]")
 
     console.print(
         "\n[bold green]ALL CHECKS PASSED[/bold green]"

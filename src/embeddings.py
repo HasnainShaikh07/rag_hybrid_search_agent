@@ -33,7 +33,7 @@ class GeminiEmbedder:
         Args:
             client: google-genai client.
             model: Embedding model id, e.g. "gemini-embedding-2".
-            dimension: Output vector size (must match the Pinecone index).
+            dimension: Output vector size (must match the database column).
             batch_size: Number of texts sent per API request.
         """
         self.client = client

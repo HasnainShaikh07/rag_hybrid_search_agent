@@ -1,4 +1,4 @@
-"""Retrieval logic (hybrid + RRF, fallback, single searches) with fake Pinecone/Gemini.
+"""Hybrid retrieval logic (keyword + semantic, RRF) with a fake database and embedder.
 
 FakeStore (tests/conftest.py) returns chunks 0, 1, 2, ... for semantic search and the
 same chunks in REVERSE order (29, 28, ...) for keyword search.
@@ -6,13 +6,7 @@ same chunks in REVERSE order (29, 28, ...) for keyword search.
 
 import pytest
 
-from src.tools import (
-    SearchResult,
-    format_results_for_llm,
-    is_relevant,
-    reciprocal_rank_fusion,
-    search_documents,
-)
+from src.tools import SearchResult, format_results_for_llm, reciprocal_rank_fusion, search_documents
 from src.vector_store import Match
 
 
@@ -20,9 +14,8 @@ def m(chunk_id: str) -> Match:
     return Match(id=chunk_id, score=0.0, metadata={"text": chunk_id})
 
 
-def chunk_number(result: SearchResult | Match) -> int:
-    chunk_id = result.chunk_id if isinstance(result, SearchResult) else result.id
-    return int(chunk_id.split("#")[1])
+def chunk_number(result: SearchResult) -> int:
+    return int(result.chunk_id.split("#")[1])
 
 
 # ----------------------------------------------------------------- RRF
@@ -55,66 +48,44 @@ async def test_hybrid_is_default_and_runs_both_searches(deps, fake_store, fake_e
     results = await search_documents(deps, "who is the CTO?", match_count=3)
 
     assert fake_embedder.queries == ["who is the CTO?"]  # semantic ran
-    assert fake_store.sparse_inputs == [(["who is the CTO?"], "query")]  # keyword ran
-    assert fake_store.dense_top_k == fake_store.sparse_top_k == 20
-    # keyword 29..10 + semantic 0..19 -> 30 unique candidates go to the reranker
-    assert fake_store.rerank_calls == [("who is the CTO?", 30, 3)]
-    assert [r.found_by for r in results] == ["hybrid"] * 3
+    assert fake_store.keyword_queries == [("who is the CTO?", 20)]  # keyword ran
+    assert fake_store.dense_top_k == 20
+    assert len(results) == 3
+    assert all(r.found_by == "hybrid" for r in results)
 
 
-async def test_hybrid_puts_chunks_found_by_both_searches_first(deps) -> None:
+async def test_hybrid_returns_top_of_rrf_order(deps) -> None:
     results = await search_documents(deps, "q", match_count=10)
-    # Chunks 10-19 are in both lists; the (order-preserving) fake reranker shows RRF put
-    # them ahead of chunks that only one search found.
+    # Keyword gives 29..10, semantic gives 0..19: chunks 10-19 are in BOTH lists, so
+    # RRF ranks them above chunks that only one search found. No reranker on this branch.
     assert sorted(chunk_number(r) for r in results) == list(range(10, 20))
+    assert 0.0 < results[0].score < 0.05
 
 
-# ----------------------------------------------------------------- fallback
+async def test_hybrid_still_works_when_keyword_search_finds_nothing(deps, fake_store) -> None:
+    async def no_keyword_hits(query: str, top_k: int) -> list[Match]:
+        return []
 
+    fake_store.query_keyword = no_keyword_hits  # type: ignore[method-assign]
+    results = await search_documents(deps, "how do we look after new employees?", match_count=3)
 
-async def test_fallback_uses_keyword_results_when_relevant(deps, fake_store, fake_embedder) -> None:
-    fake_store.rerank_scores = [0.8]
-
-    results = await search_documents(deps, "ConversePro", match_count=3, search_type="fallback")
-
-    assert [r.found_by for r in results] == ["keyword"] * 3
-    assert [chunk_number(r) for r in results] == [29, 28, 27]
-    assert fake_embedder.queries == [], "semantic search should be skipped"
-
-
-async def test_fallback_switches_to_semantic_when_keywords_miss(
-    deps, fake_store, fake_embedder
-) -> None:
-    fake_store.rerank_scores = [0.1, 0.7]
-
-    results = await search_documents(deps, "new hires?", match_count=3, search_type="fallback")
-
-    assert [r.found_by for r in results] == ["semantic"] * 3
-    assert [chunk_number(r) for r in results] == [0, 1, 2]
-    assert len(fake_store.rerank_calls) == 2
-
-
-async def test_fallback_threshold_is_inclusive(deps, fake_store) -> None:
-    fake_store.rerank_scores = [deps.settings.relevance_threshold]
-    results = await search_documents(deps, "q", match_count=1, search_type="fallback")
-    assert results[0].found_by == "keyword"
+    assert [chunk_number(r) for r in results] == [0, 1, 2]  # semantic order survives
 
 
 # ----------------------------------------------------------------- single searches
 
 
-async def test_keyword_only(deps, fake_store, fake_embedder) -> None:
-    fake_store.rerank_scores = [0.01]  # low score, but keyword mode never falls back
+async def test_keyword_only(deps, fake_embedder) -> None:
     results = await search_documents(deps, "q", match_count=2, search_type="keyword")
 
     assert [chunk_number(r) for r in results] == [29, 28]
-    assert fake_embedder.queries == []
+    assert fake_embedder.queries == [], "keyword search needs no Gemini call"
 
 
 async def test_semantic_only(deps, fake_store) -> None:
     results = await search_documents(deps, "q", match_count=2, search_type="semantic")
 
-    assert fake_store.sparse_inputs == []
+    assert fake_store.keyword_queries == []
     assert [chunk_number(r) for r in results] == [0, 1]
 
 
@@ -123,13 +94,7 @@ async def test_match_count_is_capped(deps) -> None:
     assert len(results) == deps.settings.max_match_count
 
 
-# ----------------------------------------------------------------- helpers
-
-
-def test_is_relevant() -> None:
-    assert is_relevant([Match(id="a", score=0.6, metadata={})], 0.5)
-    assert not is_relevant([Match(id="a", score=0.4, metadata={})], 0.5)
-    assert not is_relevant([], 0.5)
+# ----------------------------------------------------------------- formatting
 
 
 def test_format_results_says_which_search() -> None:
@@ -141,7 +106,7 @@ def test_format_results_says_which_search() -> None:
                 document_title="T",
                 document_source="t.md",
                 content="C",
-                score=0.5,
+                score=0.03,
                 found_by="hybrid",
             )
         ]

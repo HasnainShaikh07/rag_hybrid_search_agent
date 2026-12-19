@@ -1,1 +1,1 @@
-"""Gemini + Pinecone RAG agent."""
+"""Gemini + PostgreSQL (pgvector) RAG agent."""

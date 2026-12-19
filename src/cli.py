@@ -6,6 +6,7 @@ Run with:  uv run python -m src.cli
 import asyncio
 import logging
 import os
+from urllib.parse import urlparse
 
 # Keep the chat clean: no Pydantic AI startup banner or daily update check.
 os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
@@ -98,14 +99,12 @@ def show_welcome(settings: Settings) -> None:
     """Print the banner with the active configuration."""
     console.print(
         Panel(
-            f"[bold]Gemini + Pinecone RAG Agent[/bold]\n\n"
+            f"[bold]Gemini + PostgreSQL RAG Agent[/bold]\n\n"
             f"LLM:        {settings.llm_model}\n"
             f"Embeddings: {settings.embedding_model} ({settings.embedding_dimension} dims)\n"
-            f"Indexes:    {settings.pinecone_index_name} (dense) + "
-            f"{settings.pinecone_sparse_index_name} (sparse)\n"
-            f"Search:     hybrid = keyword ({settings.sparse_model}) + semantic, "
-            f"merged with RRF (k={settings.rrf_k})\n"
-            f"Reranker:   {settings.rerank_model}\n\n"
+            f"Database:   {urlparse(settings.database_url).hostname} (pgvector)\n"
+            f"Search:     hybrid = keyword (Postgres full-text) + semantic (pgvector), "
+            f"merged with RRF (k={settings.rrf_k})\n\n"
             "Commands: [cyan]clear[/cyan] (forget conversation), [cyan]exit[/cyan]",
             border_style="blue",
         )

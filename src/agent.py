@@ -43,8 +43,7 @@ async def search_knowledge_base(
         query: A focused search query written in natural language.
         match_count: How many passages to return (1-15).
         search_type: "hybrid" (default, best for almost everything: keyword + semantic
-            search merged), "fallback" (keyword first, semantic only if needed),
-            "keyword" (exact words only) or "semantic" (meaning only).
+            search merged), "keyword" (exact words only) or "semantic" (meaning only).
 
     Returns:
         Numbered passages with their source documents.

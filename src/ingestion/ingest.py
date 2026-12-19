@@ -1,9 +1,9 @@
-"""Ingestion pipeline: files -> Docling -> chunks -> dense + sparse vectors -> Pinecone.
+"""Ingestion pipeline: files -> Docling -> chunks -> Gemini embeddings -> PostgreSQL (pgvector).
 
 Run with:
     uv run python -m src.ingestion.ingest                 # ingest ./documents
     uv run python -m src.ingestion.ingest -d my_docs      # another folder
-    uv run python -m src.ingestion.ingest --clean         # wipe the namespace first
+    uv run python -m src.ingestion.ingest --clean         # delete all stored documents first
 """
 
 import argparse
@@ -27,13 +27,10 @@ from src.ingestion.chunker import (
 )
 from src.providers import get_genai_client
 from src.settings import Settings, get_settings
-from src.vector_store import PineconeStore, SparseVector, VectorRecord
+from src.vector_store import ChunkRecord, PostgresStore
 
 console = Console()
 logger = logging.getLogger(__name__)
-
-# Pinecone allows 40 KB of metadata per vector; chunk text is far below this.
-_MAX_METADATA_TEXT_CHARS = 30_000
 
 
 @dataclass
@@ -61,7 +58,7 @@ def find_documents(folder: Path) -> list[Path]:
 
 
 def make_document_id(path: Path, root: Path) -> str:
-    """Create a stable, Pinecone-safe id from a file's path.
+    """Create a stable, URL-safe id from a file's path.
 
     Stable ids mean re-ingesting a file overwrites its old chunks instead of
     creating duplicates.
@@ -86,35 +83,23 @@ def extract_title(path: Path, chunks: list[Chunk]) -> str:
 
 
 def build_records(
-    document_id: str,
-    title: str,
-    source: str,
-    chunks: list[Chunk],
-    vectors: list[list[float]],
-    sparse_vectors: list[SparseVector],
-) -> list[VectorRecord]:
-    """Pair each chunk with its dense vector, sparse vector and metadata.
+    document_id: str, chunks: list[Chunk], vectors: list[list[float]]
+) -> list[ChunkRecord]:
+    """Pair each chunk with its embedding, ready for the `chunks` table.
 
-    The chunk text is stored in metadata so search results can be shown without a
-    second database. Metadata values must be strings, numbers, booleans or lists
-    of strings.
+    Postgres computes the keyword column (`fts`) itself from the chunk text, so the
+    only vector we send is the Gemini embedding.
     """
     return [
-        VectorRecord(
+        ChunkRecord(
             id=f"{document_id}#{chunk.index:04d}",
-            values=vector,
-            sparse=sparse,
-            metadata={
-                "document_id": document_id,
-                "title": title,
-                "source": source,
-                "chunk_index": chunk.index,
-                "token_count": chunk.token_count,
-                "headings": chunk.headings,
-                "text": chunk.text[:_MAX_METADATA_TEXT_CHARS],
-            },
+            chunk_index=chunk.index,
+            content=chunk.text,
+            embedding=vector,
+            token_count=chunk.token_count,
+            headings=chunk.headings,
         )
-        for chunk, vector, sparse in zip(chunks, vectors, sparse_vectors, strict=True)
+        for chunk, vector in zip(chunks, vectors, strict=True)
     ]
 
 
@@ -124,9 +109,9 @@ async def ingest_file(
     converter: DocumentConverter,
     chunker: DocumentChunker,
     embedder: GeminiEmbedder,
-    store: PineconeStore,
+    store: PostgresStore,
 ) -> IngestionResult:
-    """Convert, chunk, embed (dense + sparse) and store a single file.
+    """Convert, chunk, embed and store a single file.
 
     Docling is synchronous and CPU-heavy, so it runs in a worker thread
     (`asyncio.to_thread`) to avoid blocking the event loop.
@@ -141,16 +126,10 @@ async def ingest_file(
 
         document_id = make_document_id(path, root)
         title = extract_title(path, chunks)
-        texts = [c.text for c in chunks]
-        # Dense (Gemini, meaning) and sparse (Pinecone, keywords) vectors, computed concurrently.
-        vectors, sparse_vectors = await asyncio.gather(
-            embedder.embed_documents(texts, [title] * len(texts)),
-            store.encode_sparse(texts, input_type="passage"),
-        )
-        # Remove old chunks first: if the file got shorter, stale chunks would remain.
-        await store.delete_document(document_id)
-        await store.upsert(
-            build_records(document_id, title, source, chunks, vectors, sparse_vectors)
+        vectors = await embedder.embed_documents([c.text for c in chunks], [title] * len(chunks))
+        # One transaction: delete the old version (and its chunks), insert the new one.
+        await store.replace_document(
+            document_id, title, source, build_records(document_id, chunks, vectors)
         )
         return IngestionResult(source, len(chunks), time.perf_counter() - start)
     except Exception as e:  # one bad file must not stop the whole run
@@ -163,7 +142,7 @@ async def run_ingestion(folder: Path, clean: bool, settings: Settings) -> list[I
 
     Args:
         folder: Directory with documents.
-        clean: Delete everything in the namespace before ingesting.
+        clean: Delete all stored documents before ingesting.
         settings: Application settings.
 
     Returns:
@@ -184,11 +163,11 @@ async def run_ingestion(folder: Path, clean: bool, settings: Settings) -> list[I
         batch_size=settings.embedding_batch_size,
     )
 
-    store = PineconeStore(settings)
+    store = PostgresStore(settings)
     try:
-        await store.connect(create_if_missing=True)
+        await store.connect(create_schema=True)
         if clean:
-            console.print("[yellow]Deleting existing vectors in namespace...[/yellow]")
+            console.print("[yellow]Deleting all stored documents...[/yellow]")
             await store.delete_all()
 
         results: list[IngestionResult] = []
@@ -207,9 +186,9 @@ async def run_ingestion(folder: Path, clean: bool, settings: Settings) -> list[I
 
 def main() -> None:
     """Command-line entry point."""
-    parser = argparse.ArgumentParser(description="Ingest documents into Pinecone")
+    parser = argparse.ArgumentParser(description="Ingest documents into PostgreSQL")
     parser.add_argument("-d", "--documents", default="documents", help="Folder to ingest")
-    parser.add_argument("--clean", action="store_true", help="Delete existing vectors first")
+    parser.add_argument("--clean", action="store_true", help="Delete stored documents first")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.WARNING)
@@ -225,10 +204,6 @@ def main() -> None:
     console.print(
         f"\n[bold]Done:[/bold] {len(ok)}/{len(results)} files, "
         f"{sum(r.chunks for r in ok)} chunks stored."
-    )
-    console.print(
-        "[dim]Note: Pinecone is eventually consistent; new vectors may take a few "
-        "seconds to become searchable.[/dim]"
     )
 
 

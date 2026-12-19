@@ -12,7 +12,7 @@ async def test_agent_calls_search_tool(settings, deps, fake_store) -> None:
     with agent.override(model=TestModel()):
         result = await agent.run("What is the revenue goal?", deps=deps)
 
-    assert fake_store.rerank_calls, "the agent should have searched the knowledge base"
+    assert fake_store.keyword_queries, "the agent should have searched the knowledge base"
     assert "search_knowledge_base" in result.output
 
 
